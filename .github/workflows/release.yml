@@ -1,33 +1,90 @@
-# On a v* tag: run CI, then publish the SDK (tar.gz + zip, with the prebuilt PC runtime and the PS5
-# loader), the shvi CLI as single binaries for Windows / Linux / macOS, and the install scripts.
+# Publishes a GitHub release when main carries a version that has no release yet, and keeps the next
+# release PR open (release-please). See docs/VERSIONING.md.
+#
+# Nobody bumps versions by hand. release-please reads the conventional commits merged since the last
+# release and keeps a "chore: release vX.Y.Z" PR that bumps version.txt, project(VERSION) in
+# CMakeLists.txt, tools/shvi-cli/package.json and sdk/include/shvi/version.h, and adds the "## [X.Y.Z]"
+# section to CHANGELOG.md. Merging that PR is the release: this workflow then runs CI, builds every
+# package, tests the packaged SDK, tags vX.Y.Z on the merge commit and publishes the release with that
+# changelog section as its notes. A push to main whose version is already released publishes nothing
+# and only refreshes the release PR. Pushing a v* tag by hand, or running the workflow by hand,
+# (re)publishes that version.
+#
+# Assets: player zips (mods folder, game folder, runner, PS5), the SDK (tar.gz + zip, with the prebuilt
+# PC runtime and the PS5 loader), the shvi CLI for Windows / Linux / macOS, the install scripts, and
+# SHA256SUMS.txt.
+#
+# The SDK is what every mod author builds against, so no release goes out without it, and none goes out
+# with an SDK that has not been tested: sdk-test unpacks the very shvi-sdk-<version>.tar.gz that will be
+# published (as `shvi sdk install` does) and builds, tests and packages a mod from every CLI template
+# against it, on Windows (pc) and Linux (sim, ps5). publish waits for it.
 name: release
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      release: ${{ steps.v.outputs.release }}
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version, and whether it is released yet
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cli="$(jq -r .version tools/shvi-cli/package.json)"
+          cmake="$(sed -nE 's/^project\(scripthook_vi VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)"
+          sdk="$(sed -nE 's/^#define SHVI_SDK_VERSION_STRING "([0-9.]+)".*/\1/p' sdk/include/shvi/version.h)"
+          txt="$(tr -d '[:space:]' < version.txt)"
+          if [ "$cli" != "$cmake" ] || [ "$cli" != "$sdk" ] || [ "$cli" != "$txt" ]; then
+            echo "::error::versions disagree: tools/shvi-cli/package.json $cli, CMakeLists.txt $cmake, sdk/include/shvi/version.h $sdk, version.txt $txt" >&2; exit 1
+          fi
+          version="$cli"; tag="v$version"
+          if [ "${{ github.ref_type }}" = tag ] && [ "${{ github.ref_name }}" != "$tag" ]; then
+            echo "::error::tag ${{ github.ref_name }} != version $version" >&2; exit 1
+          fi
+          if ! grep -qF "## [$version]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## [$version]' section" >&2; exit 1
+          fi
+          release=true
+          if [ "${{ github.event_name }}" = push ] && [ "${{ github.ref_type }}" = branch ] \
+             && gh release view "$tag" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            release=false
+            echo "$tag is already released; nothing to do"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
   ci:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
     uses: ./.github/workflows/ci.yml
 
   package:
-    needs: ci
+    needs: [plan, ci]
     runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-      - name: Version from the tag must match the CLI
-        id: v
-        run: |
-          tag="${{ github.ref_name }}"
-          version="${tag#v}"
-          cli="$(jq -r .version tools/shvi-cli/package.json)"
-          if [ "$version" != "$cli" ]; then echo "tag $tag != tools/shvi-cli/package.json $cli" >&2; exit 1; fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           name: win64-runtime
@@ -36,17 +93,16 @@ jobs:
         with:
           name: ps5-elfs
           path: artifacts/ps5
+      - name: Player packages
+        run: bash tools/release/package-players.sh --version "$VERSION" --win64 artifacts/win64 --ps5 artifacts/ps5 --out dist
       - name: SDK archives
         run: |
-          bun tools/release/package-sdk.ts --version "${{ steps.v.outputs.version }}" \
-            --win64-runtime artifacts/win64 --ps5-loader artifacts/ps5/shvi_loader.elf --out dist
-      - name: Sample mods as player packages
-        run: |
-          mkdir -p dist/samples
-          cd artifacts/ps5 && zip -q "../../dist/samples/samples-ps5-${{ steps.v.outputs.version }}.zip" *.elf && cd ../..
-          cd artifacts/win64/game && zip -qr "../../../dist/samples/samples-pc-${{ steps.v.outputs.version }}.zip" shvi/plugins && cd ../../..
+          bun tools/release/package-sdk.ts --version "$VERSION" \
+            --win64-runtime artifacts/win64 --ps5-loader artifacts/ps5/shvi_loader.elf \
+            --ps5-run artifacts/ps5/ScriptHookVI.elf --out dist
       - name: CLI binaries
         run: |
+          mkdir -p dist/cli
           for t in windows-x64 linux-x64 darwin-x64 darwin-arm64; do
             ext=""; [ "$t" = windows-x64 ] && ext=".exe"
             bun build tools/shvi-cli/src/cli.ts --compile --minify --target="bun-$t" --outfile "dist/cli/shvi-$t$ext"
@@ -55,16 +111,157 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          sha256sum shvi-sdk-*.tar.gz shvi-sdk-*.zip cli/* samples/* > SHA256SUMS.txt
+          sha256sum scripthook-vi-*.zip shvi-sdk-*.tar.gz shvi-sdk-*.zip cli/* | sed 's#  cli/#  #' > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Release notes from CHANGELOG.md
+        run: |
+          awk -v h="## [$VERSION]" '
+            index($0, h) == 1 { on = 1; next }
+            on && index($0, "## [") == 1 { exit }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          {
+            echo
+            echo "## Install"
+            echo
+            echo "Download the zip for your setup and follow \`INSTALL.txt\` inside it, or the"
+            echo "[install guide](https://github.com/${{ github.repository }}/blob/$TAG/README.md#install)."
+            echo
+            echo "| Zip | For |"
+            echo "|---|---|"
+            echo "| \`scripthook-vi-$VERSION-runner.zip\` | Xbox exe 1.0.2.1 under larp (LarpCity), beside \`larp.exe\` |"
+            echo "| \`scripthook-vi-$VERSION-mods-folder.zip\` | Xbox exe 1.0.2.1 under an unpatched VIctory, a VIctory fork or darner |"
+            echo "| \`scripthook-vi-$VERSION-game-folder.zip\` | VIctory with \`load_host_dlls.patch\`; the future PC build |"
+            echo "| \`scripthook-vi-$VERSION-ps5.zip\` | Jailbroken PS5, game 01.002.001 |"
+            echo "| \`shvi-sdk-$VERSION.zip\` / \`.tar.gz\`, \`shvi-*\` | SDK and CLI for mod authors |"
+            echo
+            echo "Story mode only. Stay offline. You need your own legal copy of the game."
+          } >> notes.md
+          abi="$(cat dist/shvi-sdk-$VERSION/ABI)"
+          {
+            echo
+            echo "## SDK for mod authors"
+            echo
+            echo "\`shvi-sdk-$VERSION\` (plugin ABI $abi): headers (\`shvi/version.h\` says \`$VERSION\`), CMake, the"
+            echo "simulator, samples, and the prebuilt PC runtime and PS5 loader. Tested before publishing: a mod from every"
+            echo "CLI template is built, tested and packaged against this archive on Windows and Linux (sim, PS5)."
+            echo
+            echo "- With the CLI: \`shvi new\` (shvi $VERSION targets SDK $VERSION), or \`shvi sdk install $VERSION\` to fetch it."
+            echo "- By hand: unpack the zip and point CMake at it (\`SHVI_SDK_DIR\`); see \`docs/SDK.md\` inside."
+            echo "- Mods built for plugin ABI $abi load on any host with ABI ${abi%%.*}.x where x >= ${abi#*.}."
+          } >> notes.md
+          cat notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: |
+            dist/scripthook-vi-*.zip
+            dist/shvi-sdk-*.tar.gz
+            dist/shvi-sdk-*.zip
+            dist/cli/
+            dist/SHA256SUMS.txt
+            notes.md
+          if-no-files-found: error
+
+  # Builds, tests and packages a mod from every template against the packaged SDK, not the checkout.
+  sdk-test:
+    needs: [plan, package]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: release
+      - name: Linux toolchain and ps5-payload-sdk
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang-18 lld-18 unzip
+          echo "CC=clang-18" >> "$GITHUB_ENV"; echo "CXX=clang++-18" >> "$GITHUB_ENV"
+          bun tools/shvi-cli/src/cli.ts doctor --install-ps5-sdk
+          echo "PS5_PAYLOAD_SDK=$HOME/.shvi/ps5-payload-sdk" >> "$GITHUB_ENV"
+      - name: Unpack the SDK archive that will be published
+        run: |
+          archive="$PWD/release/dist/shvi-sdk-$VERSION.tar.gz"
+          tmp="$RUNNER_TEMP"; command -v cygpath >/dev/null && tmp="$(cygpath -u "$tmp")"
+          mkdir -p "$tmp/sdk" && cp "$archive" "$tmp/sdk/" && cd "$tmp/sdk"
+          tar -xzf "shvi-sdk-$VERSION.tar.gz"
+          test "$(cat "shvi-sdk-$VERSION/VERSION")" = "$VERSION"
+          grep -q "SHVI_SDK_VERSION_STRING \"$VERSION\"" "shvi-sdk-$VERSION/sdk/include/shvi/version.h"
+          echo "SHVI_E2E_SDK=$(pwd -W 2>/dev/null || pwd)/shvi-sdk-$VERSION" >> "$GITHUB_ENV"
+      - name: Every template against the packaged SDK
+        working-directory: tools/shvi-cli
+        env:
+          SHVI_E2E: "1"
+        run: bun test test/e2e.test.ts
+
+  publish:
+    needs: [plan, package, sdk-test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: .
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="${{ steps.v.outputs.tag }}"
-          files=(dist/shvi-sdk-*.tar.gz dist/shvi-sdk-*.zip dist/cli/* dist/samples/* dist/SHA256SUMS.txt)
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "${files[@]}" --clobber
+          files=(dist/scripthook-vi-*.zip dist/shvi-sdk-*.tar.gz dist/shvi-sdk-*.zip dist/cli/* dist/SHA256SUMS.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+            gh release edit "$TAG" --notes-file notes.md
           else
-            gh release create "$tag" "${files[@]}" --title "ScriptHook VI $tag" --generate-notes --prerelease
+            gh release create "$TAG" "${files[@]}" --target "$GITHUB_SHA" \
+              --title "ScriptHook VI $TAG" --notes-file notes.md --latest
           fi
+      # release-please does not publish here (skip-github-release), so tell it this release PR is done;
+      # otherwise it refuses to open the next one while a merged PR is still "autorelease: pending".
+      - name: Mark the merged release PR as released
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh label create "autorelease: tagged" --color ededed --force
+          for pr in $(gh api "repos/$GH_REPO/commits/$GITHUB_SHA/pulls" \
+                        --jq '.[] | select(any(.labels[]; .name == "autorelease: pending")) | .number'); do
+            gh pr edit "$pr" --remove-label "autorelease: pending" --add-label "autorelease: tagged"
+          done
+
+  # Opens or refreshes the "chore: release vX.Y.Z" PR from the commits merged since the last release. Runs
+  # after publish (or when there was nothing to publish), so it always sees the latest release.
+  # Repository settings: allow GitHub Actions to create pull requests. With a RELEASE_PLEASE_TOKEN secret
+  # (fine-grained PAT: contents + pull requests write) the release PR also gets the ci.yml checks, which
+  # PRs opened with the default token do not.
+  release-pr:
+    needs: [plan, publish]
+    if: >-
+      always() && github.ref == 'refs/heads/main' && needs.plan.result == 'success' &&
+      (needs.plan.outputs.release == 'false' || needs.publish.result == 'success')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: googleapis/release-please-action@v4
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json

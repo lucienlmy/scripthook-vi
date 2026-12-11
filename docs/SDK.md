@@ -4,7 +4,7 @@ This SDK builds a GTA VI story-mode mod from **one source tree** for:
 
 | Target | Output | Runs in | Status |
 |---|---|---|---|
-| `pc` | `<mod>.asi` (Windows DLL) | ScriptHook VI core (`dinput8.dll` + `shvi/shvi_core.dll`), today under the VIctory-based layer | in game ✅ |
+| `pc` | `<mod>.asi` (Windows DLL) | ScriptHook VI core (`dinput8.dll` + `shvi/ScriptHookVI.dll`), today under the VIctory-based layer | in game ✅ |
 | `ps5` | `<mod>.elf` (mod + PS5 runtime + engine, one PIE ELF in payload format) and `shvi_loader.elf` | the console's ELF loader: dry run in its own process; injection into the game is the next milestone | builds ✅ · console 🧪 |
 | `sim` | `<mod>.so` / the PC `.asi` | `shvi_sim`, the offline simulator: no game, scripted keys, menu as text | ✅ (CI) |
 
@@ -71,7 +71,7 @@ project(my_mod LANGUAGES C CXX)
 include($ENV{SHVI_SDK}/sdk/cmake/ShviMod.cmake)
 enable_testing()
 shvi_add_mod(my_mod SOURCES src/main.cpp)   # .asi / .elf / .so depending on the platform
-shvi_add_ps5_loader()                       # PS5 only: also build shvi_loader.elf
+shvi_add_ps5_loader()                       # PS5 only: also build ScriptHookVI.elf and shvi_loader.elf
 ```
 
 ```sh
@@ -182,6 +182,9 @@ Hosts without it report `SHVI_OK`. Async creation (`script_function_call` of the
 
 ## ABI and versions
 
-`shvi.h` is append-only (ABI 1.10). We release the CLI and the SDK together. `shvi.json` pins
-`sdk.version`. On first use, `shvi` downloads that SDK release into `~/.shvi/sdk/<version>`.
+`shvi.h` is append-only (`SHVI_ABI_MAJOR`.`SHVI_ABI_MINOR`, 1.11 in this SDK). Every release ships an
+SDK, `shvi-sdk-<version>.tar.gz` / `.zip`, tested before it is published: a mod from every template is built
+against the archive itself. `shvi/version.h` (`SHVI_SDK_VERSION_STRING`, included by `shvi.h`) and the
+archive's `VERSION` and `ABI` files say which release you have. We release the CLI and the SDK together:
+shvi x.y.z creates mods against SDK x.y.z. `shvi.json` pins `sdk.version`. On first use, `shvi` downloads that SDK release into `~/.shvi/sdk/<version>`.
 `--sdk <dir>` or `SHVI_SDK` points at a checkout instead.

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(scripthook_vi VERSION 0.1.0 LANGUAGES C CXX)
+project(scripthook_vi VERSION 0.1.0 LANGUAGES C CXX) # x-release-please-version
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "ScriptHook VI is x64 only")
@@ -59,9 +59,15 @@ add_library(shvi_core_lib STATIC
   src/core/native_table.cpp
   src/core/trampoline.cpp
   src/core/title_finder.cpp
-  src/engine/draw.cpp)
+  src/core/hot_reload.cpp
+  src/core/input_block.cpp
+  src/core/console_args.cpp
+  src/core/console.cpp
+  src/core/trace.cpp
+  src/engine/draw.cpp
+  src/engine/notify.cpp)
 target_include_directories(shvi_core_lib PUBLIC src sdk/include)
-target_link_libraries(shvi_core_lib PUBLIC shell32)
+target_link_libraries(shvi_core_lib PUBLIC shell32 minhook)
 
 # ---------------------------------------------------------------- Dear ImGui (pinned) + D3D12 overlay (T7.1)
 FetchContent_Declare(imgui
@@ -80,7 +86,7 @@ target_compile_definitions(imgui PUBLIC IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS IM
 target_compile_options(imgui PRIVATE /W0)
 
 add_library(shvi_overlay STATIC src/core/overlay_d3d12.cpp src/core/overlay_vtables.cpp)
-target_link_libraries(shvi_overlay PUBLIC shvi_core_lib minhook imgui d3d12 dxgi d3dcompiler)
+target_link_libraries(shvi_overlay PUBLIC shvi_core_lib minhook imgui d3d12 dxgi d3dcompiler windowscodecs ole32)
 
 # ---------------------------------------------------------------- game profiles (static lib)
 add_library(shvi_profiles STATIC
@@ -99,6 +105,8 @@ target_link_libraries(shvi_crash PRIVATE dbghelp psapi shell32)
 add_library(shvi_core SHARED src/core/core_main.cpp)
 target_link_libraries(shvi_core PRIVATE shvi_profiles shvi_overlay shvi_crash_guard)
 add_dependencies(shvi_core shvi_crash)
+# Players see ScriptHookVI.dll; the target keeps its short name.
+set_target_properties(shvi_core PROPERTIES OUTPUT_NAME ScriptHookVI)
 target_link_options(shvi_core PRIVATE "${SHVI_RELEASE_PDB_LINK}")
 target_link_options(shvi_crash PRIVATE "${SHVI_RELEASE_PDB_LINK}")
 
@@ -157,14 +165,14 @@ endif()
 
 # ---------------------------------------------------------------- install = game folder layout
 # cmake --install build --config Release --prefix dist
-#   dist/game/dinput8.dll, dist/game/shvi/shvi_core.dll, dist/game/shvi/plugins/hello_engine.asi
+#   dist/game/dinput8.dll, dist/game/shvi/ScriptHookVI.dll, dist/game/shvi/plugins/hello_engine.asi
 install(TARGETS shvi_proxy_dinput8 RUNTIME DESTINATION game)
 install(TARGETS shvi_core shvi_crash RUNTIME DESTINATION game/shvi)
 install(FILES $<TARGET_PDB_FILE:shvi_core> $<TARGET_PDB_FILE:shvi_crash> DESTINATION game/shvi OPTIONAL)
 install(TARGETS hello_engine menu_demo trainer RUNTIME DESTINATION game/shvi/plugins)
 install(FILES $<TARGET_PDB_FILE:hello_engine> $<TARGET_PDB_FILE:menu_demo> $<TARGET_PDB_FILE:trainer> DESTINATION game/shvi/plugins OPTIONAL)
 install(TARGETS shvi_pick_proxy shvi_scan RUNTIME DESTINATION tools)
-install(FILES sdk/include/shvi/shvi.h sdk/include/shvi/shvi.hpp sdk/include/shvi/ui.hpp
+install(FILES sdk/include/shvi/shvi.h sdk/include/shvi/version.h sdk/include/shvi/shvi.hpp sdk/include/shvi/ui.hpp
               sdk/include/shvi/vi_ui.hpp sdk/include/shvi/natives_vi.hpp DESTINATION sdk/include/shvi)
 # Native table (T2.3): the profile loads <game>\shvi\natives\<PE timestamp>.json.
 install(FILES crossmap/gta6_xbox_1.0.2.1.json DESTINATION game/shvi/natives RENAME 1794606036.json)
@@ -173,10 +181,19 @@ if(TARGET shvi_proxy_xinput1_4)
   install(TARGETS shvi_proxy_xinput1_4 RUNTIME DESTINATION runner)
   install(TARGETS shvi_core shvi_crash RUNTIME DESTINATION runner/shvi)
   install(FILES $<TARGET_PDB_FILE:shvi_core> $<TARGET_PDB_FILE:shvi_crash> DESTINATION runner/shvi OPTIONAL)
-  install(TARGETS hello_engine menu_demo RUNTIME DESTINATION runner/shvi/plugins)
-  install(FILES $<TARGET_PDB_FILE:hello_engine> $<TARGET_PDB_FILE:menu_demo> DESTINATION runner/shvi/plugins OPTIONAL)
+  install(TARGETS hello_engine menu_demo trainer RUNTIME DESTINATION runner/shvi/plugins)
+  install(FILES $<TARGET_PDB_FILE:hello_engine> $<TARGET_PDB_FILE:menu_demo> $<TARGET_PDB_FILE:trainer> DESTINATION runner/shvi/plugins OPTIONAL)
   install(FILES crossmap/gta6_xbox_1.0.2.1.json DESTINATION runner/shvi/natives RENAME 1794606036.json)
 endif()
+# Mods-folder layout: dist/mods/* goes into the mods folder of a layer that loads every DLL there
+# (VIctory: %LOCALAPPDATA%\victory\mods). Only ScriptHookVI.dll sits in it; the rest in mods/shvi.
+install(TARGETS shvi_core RUNTIME DESTINATION mods)
+install(FILES $<TARGET_PDB_FILE:shvi_core> DESTINATION mods OPTIONAL)
+install(TARGETS shvi_crash RUNTIME DESTINATION mods/shvi)
+install(FILES $<TARGET_PDB_FILE:shvi_crash> DESTINATION mods/shvi OPTIONAL)
+install(TARGETS hello_engine menu_demo trainer RUNTIME DESTINATION mods/shvi/plugins)
+install(FILES $<TARGET_PDB_FILE:hello_engine> $<TARGET_PDB_FILE:menu_demo> $<TARGET_PDB_FILE:trainer> DESTINATION mods/shvi/plugins OPTIONAL)
+install(FILES crossmap/gta6_xbox_1.0.2.1.json DESTINATION mods/shvi/natives RENAME 1794606036.json)
 
 # ---------------------------------------------------------------- NativeDB pipeline (Phase 4b)
 # Zydis + Zycore (pinned). The commits go into every manifest.json the tool writes.
@@ -257,13 +274,29 @@ if(TARGET shvi_proxy_xinput1_4)
   add_test(NAME proxy_xinput1_4_forwards COMMAND shvi_proxy_xinput_test $<TARGET_FILE:shvi_proxy_xinput1_4>)
 endif()
 
+# Mods-folder start: the core arms its waiting thread from a mods folder, not from a shvi folder.
+add_executable(shvi_mods_start_test tests/mods_start_test.cpp)
+add_dependencies(shvi_mods_start_test shvi_core)
+add_test(NAME mods_folder_start_arms COMMAND shvi_mods_start_test $<TARGET_FILE:shvi_core> ${CMAKE_BINARY_DIR}/mods_start_test)
+
+# Plugin hot reload: a built plugin loaded from shadow copies, with its own path reported back.
+add_executable(shvi_hot_reload_test tests/hot_reload_test.cpp)
+target_link_libraries(shvi_hot_reload_test PRIVATE shvi_core_lib)
+add_dependencies(shvi_hot_reload_test hello_engine)
+add_test(NAME hot_reload_copies COMMAND shvi_hot_reload_test $<TARGET_FILE:hello_engine>)
+
 # Optional: check the GTA VI signature set against a real exe that is NOT in this repo.
 #   cmake -B build -DSHVI_GTA6_XBOX_EXE=C:/path/to/game_scarlett_master.exe
 set(SHVI_GTA6_XBOX_EXE "" CACHE FILEPATH "GTA VI Xbox exe for the offline signature test (optional)")
 if(SHVI_GTA6_XBOX_EXE)
+  # shvi_tests reads the exe's CodeView record (title_image_real_xbox_exe_names_its_pdb).
+  target_compile_definitions(shvi_tests PRIVATE SHVI_GTA6_XBOX_EXE_W=L"${SHVI_GTA6_XBOX_EXE}")
   add_test(NAME scan_gta6_xbox COMMAND shvi_scan ${SHVI_GTA6_XBOX_EXE})
   add_test(NAME crossmap_gta6_xbox COMMAND shvi_scan ${SHVI_GTA6_XBOX_EXE} --crossmap
            ${CMAKE_CURRENT_SOURCE_DIR}/crossmap/gta6_xbox_1.0.2.1.json)
+  # The call tracer's detour fits the real handler prologues (MinHook creates each hook; none is enabled).
+  add_test(NAME trace_hookable_gta6_xbox COMMAND shvi_scan ${SHVI_GTA6_XBOX_EXE} --crossmap
+           ${CMAKE_CURRENT_SOURCE_DIR}/crossmap/gta6_xbox_1.0.2.1.json --hookable)
 endif()
 
 # Optional: the NativeDB census of the real exe equals the kept nativedb/1794606036/census.tsv; with the
@@ -284,6 +317,6 @@ endif()
 add_executable(shvi_overlay_warp tests/overlay/warp_test.cpp)
 target_link_libraries(shvi_overlay_warp PRIVATE shvi_overlay)
 add_test(NAME overlay_warp_early COMMAND shvi_overlay_warp early)
-foreach(mode late fp16 fault drawfault closefault disable stale recreate)
+foreach(mode late fp16 fault drawfault closefault disable stale recreate image)
   add_test(NAME overlay_warp_${mode} COMMAND shvi_overlay_warp ${mode})
 endforeach()

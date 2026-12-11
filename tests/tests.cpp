@@ -27,7 +27,10 @@
 #include "core/native_table.h"
 #include "core/trampoline.h"
 #include "engine/draw.h"
+#include "engine/notify.h"
 #include "core/host_info.h"
+#include "core/hot_reload.h"
+#include "core/input_block.h"
 #include "core/title_finder.h"
 #include "shvi/natives_vi.hpp"
 #include "shvi/vi_ui.hpp"
@@ -352,7 +355,11 @@ TEST(invoker_has_mapped_and_abi_1_5) {
     CHECK(offsetof(shvi_api, script_object_pin) == offsetof(shvi_api, script_function_call) + sizeof(void*));  // 1.7 follows
     CHECK(offsetof(shvi_api, hud_subtitle_show) == offsetof(shvi_api, script_object_unpin) + sizeof(void*));  // 1.8 follows
     CHECK(offsetof(shvi_api, script_owner_tick) == offsetof(shvi_api, script_task_is_completed) + sizeof(void*));  // 1.10 follows
-    CHECK(SHVI_ABI_MINOR >= 10 && sizeof(shvi_api) == offsetof(shvi_api, script_owner_tick) + sizeof(void*));
+    CHECK(offsetof(shvi_api, input_block) == offsetof(shvi_api, script_owner_tick) + sizeof(void*));  // 1.11 follows
+    CHECK(offsetof(shvi_api, notify) == offsetof(shvi_api, input_block) + sizeof(void*));
+    CHECK(offsetof(shvi_api, texture_load) == offsetof(shvi_api, notify) + sizeof(void*));
+    CHECK(offsetof(shvi_api, draw_image) == offsetof(shvi_api, texture_load) + sizeof(void*));
+    CHECK(SHVI_ABI_MINOR >= 11 && sizeof(shvi_api) == offsetof(shvi_api, draw_image) + sizeof(void*));
     CHECK(offsetof(shvi_api, script_context_enter) == offsetof(shvi_api, hud_help_clear) + sizeof(void*));  // 1.9 follows
     CHECK(offsetof(shvi_api, script_native_task) == offsetof(shvi_api, script_context_leave) + sizeof(void*));  // also 1.9
     CHECK(offsetof(shvi_api, script_task_is_completed) == offsetof(shvi_api, script_native_task) + sizeof(void*));
@@ -617,6 +624,148 @@ TEST(keyboard_dispatch_passes_vk_and_state) {
     keys.Run(std::uint32_t{'K'}, 1);
     keys.Run(std::uint32_t{'K'}, 0);
     CHECK((log == std::vector<std::uint32_t>{'K' * 2 + 1, 'K' * 2}));
+}
+
+TEST(callback_list_wait_idle_waits_out_a_run_in_progress) {
+    CallbackList<std::uint32_t, int> keys;
+    static std::atomic<int> entered{0}, release{0};
+    entered = 0;
+    release = 0;
+    int owner = 0;
+    keys.Add(&owner, [](std::uint32_t, int, void*) {
+        entered = 1;
+        while (!release.load()) Sleep(1);
+    }, nullptr);
+    CHECK(keys.WaitIdle(0));  // nothing running
+    std::thread window([&] { keys.Run(std::uint32_t{'K'}, 1); });
+    while (!entered.load()) Sleep(1);
+    keys.RemoveOwner(&owner);
+    CHECK(!keys.WaitIdle(30));  // the snapshot taken before the removal is still being called
+    release = 1;
+    CHECK(keys.WaitIdle(5000));
+    window.join();
+    CHECK(keys.Size() == 0);
+}
+
+// ------------------------------------------------------------------ hot reload
+namespace {
+reload::DirEntry Ent(const wchar_t* name, std::uint64_t size, std::uint64_t t) { return {name, {size, t}}; }
+}  // namespace
+
+TEST(hot_reload_watcher_reports_settled_changes_until_committed) {
+    using K = reload::Watcher::Kind;
+    reload::Watcher w(750);
+    w.Prime({Ent(L"a.asi", 10, 1), Ent(L"b.asi", 20, 1)});
+    CHECK(w.Update({Ent(L"a.asi", 10, 1), Ent(L"b.asi", 20, 1)}, 1000).empty());
+
+    // a.asi is rebuilt: first seen at 1000, still being written at 1500, settled from 1500.
+    CHECK(w.Update({Ent(L"A.ASI", 5, 2), Ent(L"b.asi", 20, 1)}, 1000).empty());
+    CHECK(w.Update({Ent(L"a.asi", 11, 3), Ent(L"b.asi", 20, 1)}, 1500).empty());
+    CHECK(w.Update({Ent(L"a.asi", 11, 3), Ent(L"b.asi", 20, 1)}, 2000).empty());
+    auto c = w.Update({Ent(L"a.asi", 11, 3), Ent(L"b.asi", 20, 1)}, 2250);
+    CHECK(c.size() == 1 && c[0].kind == K::Changed && c[0].name == L"a.asi" && c[0].stamp.size == 11);
+    // Not committed (say the copy failed): reported again.
+    CHECK(w.Update({Ent(L"a.asi", 11, 3), Ent(L"b.asi", 20, 1)}, 2750).size() == 1);
+    w.Commit(L"a.asi", reload::FileStamp{11, 3});
+    CHECK(w.Update({Ent(L"a.asi", 11, 3), Ent(L"b.asi", 20, 1)}, 3000).empty());
+
+    // A new file and a deleted one.
+    w.Update({Ent(L"a.asi", 11, 3), Ent(L"c.asi", 7, 4)}, 4000);
+    c = w.Update({Ent(L"a.asi", 11, 3), Ent(L"c.asi", 7, 4)}, 4750);
+    CHECK(c.size() == 2);
+    bool added = false, removed = false;
+    for (auto& x : c) {
+        added |= x.kind == K::Added && x.name == L"c.asi";
+        removed |= x.kind == K::Removed && x.name == L"b.asi";
+    }
+    CHECK(added && removed);
+    w.Commit(L"c.asi", reload::FileStamp{7, 4});
+    w.Commit(L"b.asi", std::nullopt);
+    CHECK(w.Update({Ent(L"a.asi", 11, 3), Ent(L"c.asi", 7, 4)}, 5000).empty());
+
+    // A file that comes back as it was before it settled away is no change.
+    w.Update({Ent(L"c.asi", 7, 4)}, 6000);
+    CHECK(w.Update({Ent(L"a.asi", 11, 3), Ent(L"c.asi", 7, 4)}, 6200).empty());
+    CHECK(w.Update({Ent(L"a.asi", 11, 3), Ent(L"c.asi", 7, 4)}, 9000).empty());
+}
+
+TEST(hot_reload_redirects_only_paths_in_a_copy_folder) {
+    const std::wstring root = L"C:\\Temp\\shvi-plugins", src = L"D:\\Game\\shvi\\plugins";
+    auto r = reload::RedirectPath(L"C:\\Temp\\shvi-plugins\\1234-7\\trainer.asi", root, src);
+    CHECK(r && *r == L"D:\\Game\\shvi\\plugins\\trainer.asi");
+    r = reload::RedirectPath(L"c:\\temp\\SHVI-PLUGINS\\1-1\\x.asi", root, src);
+    CHECK(r && *r == L"D:\\Game\\shvi\\plugins\\x.asi");
+    CHECK(!reload::RedirectPath(L"C:\\Temp\\shvi-plugins-other\\1-1\\x.asi", root, src));
+    CHECK(!reload::RedirectPath(L"C:\\Temp\\shvi-plugins\\x.asi", root, src));        // no copy folder
+    CHECK(!reload::RedirectPath(L"C:\\Temp\\shvi-plugins\\1-1\\sub\\x.asi", root, src));
+    CHECK(!reload::RedirectPath(L"C:\\Windows\\System32\\kernel32.dll", root, src));
+    CHECK(!reload::RedirectPath(L"C:\\Temp\\shvi-plugins\\1-1\\x.asi", L"", src));
+}
+
+TEST(hot_reload_module_name_truncates_like_windows) {
+    wchar_t w[8];
+    SetLastError(0);
+    CHECK(reload::CopyModuleName(std::wstring(L"C:\\a.asi"), w, 8) == 8);  // 8 chars do not fit in 8
+    CHECK(GetLastError() == ERROR_INSUFFICIENT_BUFFER && std::wstring(w) == L"C:\\a.as");
+    CHECK(reload::CopyModuleName(std::wstring(L"C:\\a.as"), w, 8) == 7 && std::wstring(w) == L"C:\\a.as");
+    char a[4];
+    CHECK(reload::CopyModuleName(std::string("abcdef"), a, 4) == 4 && std::string(a) == "abc");
+    CHECK(reload::CopyModuleName(std::string("abc"), a, 0) == 0);
+}
+
+// ------------------------------------------------------------------ input_block (ABI 1.11)
+TEST(input_block_collects_a_tick_and_holds_it_until_the_next) {
+    input::BlockState s;
+    const std::uint64_t t = 1'000'000;
+    s.Request(SHVI_INPUT_BLOCK_KEYBOARD);
+    CHECK(!s.Blocks(input::kBlockKeyboard, t));  // nothing until the tick ends
+    s.Request(SHVI_INPUT_BLOCK_PAD_NAV);
+    s.Request(0x80);  // unknown bits are dropped
+    CHECK(s.Pending() == (SHVI_INPUT_BLOCK_KEYBOARD | SHVI_INPUT_BLOCK_PAD_NAV));
+    s.Publish(t);
+    CHECK(s.Pending() == 0);
+    CHECK(s.Blocks(input::kBlockKeyboard, t) && s.Blocks(input::kBlockPadNav, t + 16));
+    s.Request(SHVI_INPUT_BLOCK_PAD_NAV);  // next tick: only the pad
+    s.Publish(t + 16);
+    CHECK(!s.Blocks(input::kBlockKeyboard, t + 20) && s.Blocks(input::kBlockPadNav, t + 20));
+    s.Publish(t + 33);  // a tick where nobody asked: the block ends
+    CHECK(!s.Blocks(input::kBlockPadNav, t + 34));
+}
+
+TEST(input_block_lapses_when_ticks_stop) {
+    input::BlockState s;
+    const std::uint64_t t = 5'000;
+    s.Request(input::kBlockAll);
+    s.Publish(t);
+    CHECK(s.Blocks(input::kBlockKeyboard, t + input::BlockState::kLapseMs - 1));
+    CHECK(!s.Blocks(input::kBlockKeyboard, t + input::BlockState::kLapseMs));  // no tick for 500 ms: lapsed
+    CHECK(!s.Blocks(input::kBlockPadNav, t + 60'000));
+    CHECK(!s.Blocks(input::kBlockKeyboard, t - 1));  // a clock behind the publish never blocks
+    s.Request(input::kBlockKeyboard);
+    s.Publish(t + 70'000);  // ticks resume and the plugin asks again
+    CHECK(s.Blocks(input::kBlockKeyboard, t + 70'001));
+    s.Request(input::kBlockKeyboard);
+    s.Clear();  // gate closed or guard latched: off at once, and the pending request is gone
+    CHECK(!s.Blocks(input::kBlockKeyboard, t + 70'002) && s.Pending() == 0);
+}
+
+// The real hooks in this process: no keys or pads to press here, so only that they go in and that
+// callers still get answers with a block on and off.
+TEST(input_block_hooks_install_and_pass_through) {
+    using StateFn = DWORD(WINAPI*)(DWORD, void*);
+    CHECK(input::Install() == input::kBlockAll);
+    CHECK(input::Install() == input::Supported());  // once only
+    auto key = reinterpret_cast<const std::uint8_t*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetAsyncKeyState"));
+    CHECK(key && key[0] == 0xE9);  // MinHook's jump
+    auto pad = reinterpret_cast<StateFn>(GetProcAddress(GetModuleHandleW(L"xinput1_4.dll"), "XInputGetState"));
+    unsigned char st[64] = {};
+    input::State().Request(input::kBlockAll);
+    input::State().Publish(GetTickCount64());
+    CHECK(GetAsyncKeyState(VK_F24) == 0);
+    DWORD rc = pad ? pad(0, st) : 1;
+    CHECK(rc == ERROR_SUCCESS || rc == ERROR_DEVICE_NOT_CONNECTED);
+    input::State().Clear();
+    CHECK(GetAsyncKeyState(VK_F24) == 0);
 }
 
 // ------------------------------------------------------------------ denylist
@@ -1510,6 +1659,22 @@ TEST(fiber_kill_all) {
     CHECK(n == 1 && s.Live() == 0);
 }
 
+TEST(fiber_drop_owner_now_frees_only_that_owner_at_once) {
+    FiberScheduler s([] { return std::uint64_t{0}; });
+    int a = 0, b = 0, ownerA = 0, ownerB = 0;
+    auto loop = [](void* u) { for (;;) { ++*static_cast<int*>(u); FiberScheduler::Wait(0); } };
+    s.Add(&ownerA, loop, &a);
+    s.Add(&ownerB, loop, &b);
+    s.Tick();
+    s.Add(&ownerA, loop, &a);  // still pending: dropped too
+    s.RemoveOwner(&ownerA);    // a queued removal for the same owner is dropped with it
+    CHECK(s.DropOwnerNow(&ownerA) == 2);
+    CHECK(s.Live() == 1);
+    s.Tick();
+    CHECK(a == 1 && b == 2);
+    CHECK(s.DropOwnerNow(&ownerA) == 0);
+}
+
 // ------------------------------------------------------------------ guard
 TEST(guard_arms_after_offline_streak_and_latches) {
     OnlineGuard g;
@@ -1974,6 +2139,110 @@ TEST(ui_draw_cleared_when_gate_closes) {
     CHECK(d.Front()->empty());
 }
 
+TEST(draw_list_image_item) {
+    draw::DrawList d;
+    d.AddRect(0, 0, 1, 1, 0x000000FFu);
+    d.AddImage(7, 0.1f, 0.2f, 0.3f, -1.0f, 0xFFFFFF80u);
+    d.Publish();
+    auto f = d.Front();
+    CHECK(f->size() == 2 && (*f)[1].kind == draw::Item::Kind::Image);
+    const draw::Item& it = (*f)[1];
+    CHECK(it.texture == 7 && it.x == 0.1f && it.y == 0.2f && it.w == 0.3f && it.h == -1.0f && it.rgba == 0xFFFFFF80u);
+    CHECK((*f)[0].texture == 0 && it.text.empty());
+}
+
+// ------------------------------------------------------------------ ABI 1.11 notify (engine/notify.h)
+TEST(notify_order_cap_and_text) {
+    std::uint64_t now = 1000;
+    toast::Queue q([&] { return now; });
+    for (int i = 1; i <= 7; ++i) q.Push("n" + std::to_string(i), 0);
+    auto v = q.Visible();
+    CHECK(v.size() == toast::kMaxShown);                 // the two oldest went first
+    CHECK(v.front().text == "n3" && v.back().text == "n7");  // oldest first
+    q.Clear();
+    q.Push("", 0);
+    q.Push("   ", 0);
+    q.Push(std::string_view(), 0);
+    CHECK(q.Visible().empty());
+    q.Push("two\nlines\t", 0);
+    CHECK(q.Visible().at(0).text == "two lines ");
+    std::string longText(toast::kMaxBytes - 1, 'a');
+    longText += "\xC3\xA9tail";  // a 2-byte character across the cut: dropped whole
+    q.Clear();
+    q.Push(longText, 0);
+    std::string got = q.Visible().at(0).text;
+    CHECK(got.size() == toast::kMaxBytes - 1 && got.find('\xC3') == std::string::npos);
+}
+
+TEST(notify_expiry_and_fade) {
+    std::uint64_t now = 0;
+    toast::Queue q([&] { return now; });
+    q.Push("default", 0);    // kDefaultMs
+    q.Push("short", 1000);
+    q.Push("huge", 10'000'000);  // capped at kMaxMs
+    auto alphaOf = [&](const char* t) {
+        for (auto& s : q.Visible())
+            if (s.text == t) return s.alpha;
+        return -1.0f;
+    };
+    CHECK(alphaOf("short") == 1.0f && alphaOf("default") == 1.0f);
+    now = 1000 - toast::kFadeMs / 2;  // half way through the short one's fade
+    float a = alphaOf("short");
+    CHECK(a > 0.45f && a < 0.55f);
+    now = 1000;
+    CHECK(alphaOf("short") < 0 && q.Visible().size() == 2);
+    now = toast::kDefaultMs - 100;
+    a = alphaOf("default");
+    CHECK(a > 0.2f && a < 0.3f);
+    now = toast::kDefaultMs;
+    CHECK(q.Visible().size() == 1 && alphaOf("huge") == 1.0f);
+    now = toast::kMaxMs;
+    CHECK(q.Visible().empty());
+    // Shorter than the fade: fades over its whole life.
+    now = 0;
+    q.Push("blink", 100);
+    now = 50;
+    a = alphaOf("blink");
+    CHECK(a > 0.45f && a < 0.55f);
+    CHECK(toast::Fade(0x11223380u, 0.5f) == 0x11223340u && toast::Fade(0xFFFFFFFFu, 2.0f) == 0xFFFFFFFFu &&
+          toast::Fade(0xFFFFFFFFu, -1.0f) == 0xFFFFFF00u);
+}
+
+TEST(notify_draws_bottom_left_newest_lowest) {
+    std::uint64_t now = 0;
+    toast::Queue q([&] { return now; });
+    draw::DrawList d;
+    CHECK(!q.Draw(d) && d.Pending() == 0);
+    q.Push("older", 1000);
+    q.Push("newer", 1000);
+    CHECK(q.Draw(d));
+    d.Publish();
+    auto f = d.Front();
+    CHECK(f->size() == 6);  // panel, stripe, text per notification
+    // The newest is drawn first, lowest; each panel ends at the bottom line or above the one below it.
+    const draw::Item& newestPanel = (*f)[0];
+    const draw::Item& olderPanel = (*f)[3];
+    CHECK((*f)[2].kind == draw::Item::Kind::Text && (*f)[2].text == "newer" && (*f)[5].text == "older");
+    CHECK(std::fabs(newestPanel.y + newestPanel.h - toast::kBottom) < 1e-5f);
+    CHECK(olderPanel.y + olderPanel.h < newestPanel.y && newestPanel.x == toast::kLeft);
+    CHECK(newestPanel.w > toast::kStripe + 2 * toast::kPadX && newestPanel.w < toast::kMaxWidth);
+    CHECK(newestPanel.rgba == toast::kPanel && (*f)[1].rgba == toast::kAccent && (*f)[2].rgba == toast::kText);
+    // Fading: every part's alpha drops together.
+    now = 1000 - toast::kFadeMs / 4;
+    q.Draw(d);
+    d.Publish();
+    f = d.Front();
+    CHECK(((*f)[2].rgba & 0xFF) > 0x38 && ((*f)[2].rgba & 0xFF) < 0x48 && ((*f)[1].rgba & 0xFF) < 0x48);
+    // A long text is cut to fit the widest panel.
+    q.Clear();
+    q.Push(std::string(150, 'W'), 0);
+    q.Draw(d);
+    d.Publish();
+    f = d.Front();
+    CHECK((*f)[0].w <= toast::kMaxWidth + 1e-4f && (*f)[2].text.size() < 150 &&
+          (*f)[2].text.substr((*f)[2].text.size() - 3) == "...");
+}
+
 // ------------------------------------------------------------------ ABI 1.4 present_register (T7.1)
 TEST(abi_1_4_present_fields) {
     CHECK(SHVI_ABI_MINOR >= 4);
@@ -2136,6 +2405,146 @@ TEST(title_finder_needs_every_descriptor_bound) {
     FreeLibrary(mapped);
 }
 
+// ------------------------------------------------------------------ mods-folder start: the title image
+// A PE32+ with one .rdata section holding a debug directory and its CodeView record, in file layout
+// (section raw data at 0x400) or image layout (at its RVA 0x1000), so the two differ.
+static std::vector<std::uint8_t> BuildPdbPe(const char* pdbPath, bool fileLayout, const char* sig = "RSDS") {
+    constexpr std::uint32_t kRva = 0x1000, kRaw = 0x400, kRecordAt = 0x40;
+    std::vector<std::uint8_t> pe(fileLayout ? kRaw + 0x200 : kRva + 0x1000, 0);
+    auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(pe.data());
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x80;
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(pe.data() + 0x80);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt->FileHeader.NumberOfSections = 1;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt->OptionalHeader.SizeOfImage = kRva + 0x1000;
+    nt->OptionalHeader.SizeOfHeaders = kRaw;
+    nt->OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG] = {kRva, sizeof(IMAGE_DEBUG_DIRECTORY)};
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    std::memcpy(sec->Name, ".rdata", 6);
+    sec->VirtualAddress = kRva;
+    sec->Misc.VirtualSize = 0x1000;
+    sec->PointerToRawData = kRaw;
+    sec->SizeOfRawData = 0x200;
+    const std::size_t at = fileLayout ? kRaw : kRva;
+    const std::uint32_t recordSize = 24 + static_cast<std::uint32_t>(std::strlen(pdbPath)) + 1;
+    auto dbg = reinterpret_cast<IMAGE_DEBUG_DIRECTORY*>(pe.data() + at);
+    dbg->Type = IMAGE_DEBUG_TYPE_CODEVIEW;
+    dbg->SizeOfData = recordSize;
+    dbg->AddressOfRawData = kRva + kRecordAt;
+    dbg->PointerToRawData = kRaw + kRecordAt;
+    std::memcpy(pe.data() + at + kRecordAt, sig, 4);
+    std::memcpy(pe.data() + at + kRecordAt + 24, pdbPath, recordSize - 24);
+    return pe;
+}
+
+constexpr char kXboxPdbPath[] = "X:/americas/src/sub_story/game/vs_project/Build/master/game_scarlett_master.pdb";
+
+TEST(title_image_pdb_from_codeview_record_in_both_layouts) {
+    for (bool fileLayout : {false, true}) {
+        auto pe = BuildPdbPe(kXboxPdbPath, fileLayout);
+        CHECK(title::CodeViewPdbPath(pe.data(), pe.size(), fileLayout) == kXboxPdbPath);
+        CHECK(title::CodeViewPdbPath(pe.data(), pe.size(), !fileLayout).empty());  // the other layout finds nothing
+        CHECK(title::CodeViewPdbPath(pe.data(), 0x300, fileLayout).empty());  // directory past the end
+        auto nb10 = BuildPdbPe(kXboxPdbPath, fileLayout, "NB10");
+        CHECK(title::CodeViewPdbPath(nb10.data(), nb10.size(), fileLayout).empty());
+    }
+    auto pe = BuildPdbPe(kXboxPdbPath, false);
+    CHECK(title::CodeViewPdbPath(pe.data(), 0x1050, false).empty());  // the path runs past `size`
+    reinterpret_cast<IMAGE_NT_HEADERS64*>(pe.data() + 0x80)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG] = {};
+    CHECK(title::CodeViewPdbPath(pe.data(), pe.size(), false).empty());
+
+    CHECK(title::PdbFileNameIs(kXboxPdbPath, "game_scarlett_master.pdb"));
+    CHECK(title::PdbFileNameIs("D:\\b\\GAME_SCARLETT_MASTER.PDB", "game_scarlett_master.pdb"));
+    CHECK(title::PdbFileNameIs("game_scarlett_master.pdb", "game_scarlett_master.pdb"));
+    CHECK(!title::PdbFileNameIs("X:/b/xgame_scarlett_master.pdb", "game_scarlett_master.pdb"));
+    CHECK(!title::PdbFileNameIs("X:/game_scarlett_master.pdb/other.pdb", "game_scarlett_master.pdb"));
+    CHECK(!title::PdbFileNameIs("", "game_scarlett_master.pdb"));
+    CHECK(title::ExeNameFromPdb(kXboxPdbPath) == L"game_scarlett_master.exe");
+    CHECK(title::ExeNameFromPdb("").empty());
+}
+
+// The exe name the PDB implies is what the Xbox profile matches for a mods-folder start.
+TEST(title_image_exe_name_from_pdb_matches_xbox_profile) {
+    HostInfo h = HostInfoFromTitle(GetModuleHandleW(nullptr), title::ExeNameFromPdb(kXboxPdbPath));
+    CHECK(h.exeName == L"game_scarlett_master.exe" && h.exeDir.empty());
+    bool matched = false;
+    for (auto& p : CreateGta6Profiles()) matched = matched || p->Matches(h);
+    CHECK(matched);
+}
+
+TEST(title_image_pick_by_pdb_or_layer_prefix) {
+    constexpr std::uint32_t MB = 1u << 20;
+    const title::GameImageRule rule{{"game_scarlett_master.pdb"}, {L"victory-image-", L"darner-image-"}, 64 * MB};
+    using LI = title::LoadedImage;
+    std::vector<LI> mods = {
+        LI{0x10000, 200 * MB, L"nvwgf2umx.dll", "nvwgf2umx.pdb"},           // big, but not the title
+        LI{0x20000, 2 * MB, L"victory-image-1a2b-p3c4d.dll", ""},           // the title's Bink DLL
+        LI{0x30000, 120 * MB, L"Victory-Image-45d7eba75627fecc.dll", ""},   // by prefix, no record read
+    };
+    auto pick = title::PickGameImage(mods, rule);
+    CHECK(pick && pick->base == 0x30000);
+    // A layer that renames the module: the PDB still names it.
+    mods[2].name = L"title.dll";
+    mods[2].pdbPath = kXboxPdbPath;
+    pick = title::PickGameImage(mods, rule);
+    CHECK(pick && pick->base == 0x30000);
+    mods.push_back(LI{0x40000, 100 * MB, L"darner-image-77.dll", ""});
+    pick = title::PickGameImage(mods, rule);
+    CHECK(pick && pick->base == 0x30000);  // the largest
+    // Only the title's DLLs so far: nothing yet.
+    CHECK(!title::PickGameImage({mods[0], mods[1]}, rule));
+    mods[2].sizeOfImage = 63 * MB;
+    mods[3].sizeOfImage = 10 * MB;
+    CHECK(!title::PickGameImage(mods, rule));
+}
+
+TEST(title_image_loaded_modules_carry_size_and_pdb) {
+    auto images = title::LoadedImages();
+    auto k32 = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"kernel32.dll"));
+    bool found = false;
+    for (const auto& img : images) {
+        if (img.base != k32) continue;
+        found = true;
+        CHECK(_wcsicmp(img.name.c_str(), L"kernel32.dll") == 0);
+        CHECK(img.sizeOfImage > 0x10000);
+        CHECK(title::PdbFileNameIs(img.pdbPath, "kernel32.pdb"));
+    }
+    CHECK(found);
+    const title::GameImageRule rule{{"kernel32.pdb"}, {}, 0x10000};
+    auto pick = title::PickGameImage(images, rule);
+    CHECK(pick && pick->base == k32);
+}
+
+#ifdef SHVI_GTA6_XBOX_EXE_W
+// Offline: the real exe, mapped read-only as a plain file (never as code), names the PDB the
+// mods-folder start looks for.
+TEST(title_image_real_xbox_exe_names_its_pdb) {
+    HANDLE f = CreateFileW(SHVI_GTA6_XBOX_EXE_W, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size{};
+    GetFileSizeEx(f, &size);
+    HANDLE map = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    const void* view = map ? MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : nullptr;
+    CHECK(view != nullptr);
+    if (view) {
+        auto pdb = title::CodeViewPdbPath(static_cast<const std::uint8_t*>(view), static_cast<std::size_t>(size.QuadPart), true);
+        printf("  PDB: %.*s\n", static_cast<int>(pdb.size()), pdb.data());
+        CHECK(title::PdbFileNameIs(pdb, "game_scarlett_master.pdb"));
+        CHECK(title::ExeNameFromPdb(pdb) == L"game_scarlett_master.exe");
+        CHECK(size.QuadPart >= (64ll << 20));
+        UnmapViewOfFile(view);
+    }
+    if (map) CloseHandle(map);
+    CloseHandle(f);
+}
+#endif
+
 TEST(experimental_vehicle_wrapper_uses_closed_type_and_preserves_call_abi) {
     namespace ve = shvi::gta6::vehicle_experiment;
     auto built = ve::Build(ve::kPedWrapper.data(), ve::kPedWrapper.size());
@@ -2281,4 +2690,585 @@ TEST(invoker_restores_after_a_fault_only) {
     CHECK(g_marks == 1 && g_restored == 0);                          // a good call marks, nothing to restore
     CHECK(inv.Invoke<int>(5) == 0 && inv.LastCallFailed());          // native 5 faults (SEH caught)
     CHECK(g_marks == 2 && g_restored == 7);
+}
+
+// ---- fault cut-off: a native that faults kFaultCutoff plugin calls in a row is not called again ----
+namespace {
+bool g_flakyFaults = false;
+int g_flakyCalls = 0;
+void Flaky(rage::NativeCallContext* c) {
+    ++g_flakyCalls;
+    if (g_flakyFaults) *static_cast<volatile int*>(nullptr) = 1;
+    *static_cast<std::uint64_t*>(c->ret) = 7;
+}
+Invoker MakeFlakyInvoker() {
+    return Invoker([](std::uint64_t h) -> rage::NativeHandler { return h == 6 ? Flaky : h == 1 ? fake::Add : nullptr; });
+}
+}  // namespace
+
+TEST(invoker_cuts_off_a_native_after_three_faults_in_a_row) {
+    Invoker inv = MakeFlakyInvoker();
+    g_flakyCalls = 0;
+    g_flakyFaults = true;
+    for (int i = 0; i < Invoker::kFaultCutoff; ++i) CHECK(inv.Invoke<int>(6) == 0 && inv.LastCallFailed());
+    CHECK(g_flakyCalls == Invoker::kFaultCutoff && inv.FaultCount() == 3 && inv.IsCutOff(6));
+    g_flakyFaults = false;  // would work now, but it is cut off for the session
+    CHECK(inv.Invoke<int>(6) == 0 && inv.LastCallFailed());
+    CHECK(g_flakyCalls == Invoker::kFaultCutoff && inv.CutOffCount() == 1 && inv.FaultCount() == 3);
+    CHECK(inv.Invoke<int>(1, 2, 3) == 5 && !inv.IsCutOff(1));  // other natives unaffected
+}
+
+TEST(invoker_fault_run_resets_on_success) {
+    Invoker inv = MakeFlakyInvoker();
+    g_flakyCalls = 0;
+    for (int round = 0; round < 3; ++round) {  // two faults, then a good call: never three in a row
+        g_flakyFaults = true;
+        inv.Invoke<int>(6);
+        inv.Invoke<int>(6);
+        g_flakyFaults = false;
+        CHECK(inv.Invoke<int>(6) == 7 && !inv.LastCallFailed());
+    }
+    CHECK(!inv.IsCutOff(6) && inv.FaultCount() == 6 && inv.CutOffCount() == 0 && g_flakyCalls == 9);
+}
+
+TEST(invoker_cut_off_ignores_the_guards_unchecked_probes) {
+    Invoker inv = MakeFlakyInvoker();
+    g_flakyCalls = 0;
+    g_flakyFaults = true;
+    for (int i = 0; i < 5; ++i) CHECK(inv.InvokeUnchecked<int>(6) == 0);  // probe faults don't count
+    CHECK(!inv.IsCutOff(6) && inv.FaultCount() == 5 && g_flakyCalls == 5);
+    for (int i = 0; i < Invoker::kFaultCutoff; ++i) inv.Invoke<int>(6);
+    CHECK(inv.IsCutOff(6));
+    g_flakyFaults = false;
+    CHECK(inv.InvokeUnchecked<int>(6) == 7 && !inv.LastCallFailed());  // probes still reach it
+    CHECK(inv.Invoke<int>(6) == 0 && inv.CutOffCount() == 1);
+}
+
+TEST(invoker_cut_off_keeps_fault_recovery_and_skips_it_once_cut) {
+    Invoker inv = MakeFlakyInvoker();
+    inv.SetFaultRecovery({[]() -> std::uint32_t { ++g_marks; return g_markValue; }, [](std::uint32_t m) { g_restored = m; }});
+    g_marks = 0;
+    g_flakyFaults = true;
+    int restores = 0;
+    for (int i = 0; i < Invoker::kFaultCutoff; ++i) {
+        g_restored = 0;
+        inv.Invoke<int>(6);
+        restores += g_restored == 7 ? 1 : 0;
+    }
+    CHECK(restores == Invoker::kFaultCutoff && g_marks == 3);  // every counted fault still restores the lock
+    g_restored = 0;
+    inv.Invoke<int>(6);
+    CHECK(g_marks == 3 && g_restored == 0);  // a cut-off call never reaches the game: nothing to mark or restore
+    g_flakyFaults = false;
+}
+
+TEST(invoker_cut_off_follows_the_crossmap_and_logs_once) {
+    wchar_t dir[MAX_PATH];
+    GetTempPathW(MAX_PATH, dir);
+    const std::wstring path = std::wstring(dir) + L"shvi_invoker_cutoff_test.log";
+    DeleteFileW(path.c_str());
+    shvi::log::Init(path);
+    Crossmap cm;
+    CHECK(cm.Parse("0xCCCC 0x6\n") == 1);
+    Invoker inv = MakeFlakyInvoker();
+    inv.SetCrossmap(&cm);
+    g_flakyFaults = true;
+    inv.Invoke<int>(0xCCCC);
+    inv.Invoke<int>(6);  // old and new hash share one run
+    inv.Invoke<int>(0xCCCC);
+    for (int i = 0; i < 4; ++i) inv.Invoke<int>(6);
+    g_flakyFaults = false;
+    CHECK(inv.IsCutOff(0xCCCC) && inv.IsCutOff(6) && inv.FaultCount() == 3 && inv.CutOffCount() == 4);
+    std::string text;
+    if (FILE* f = _wfsopen(path.c_str(), L"r", _SH_DENYNO)) {
+        char buf[1024];
+        while (std::fgets(buf, sizeof(buf), f)) text += buf;
+        std::fclose(f);
+    }
+    const char* line = "native 0x0000000000000006 faulted 3 calls in a row: cut off";
+    auto first = text.find(line);
+    CHECK(first != std::string::npos && text.find(line, first + 1) == std::string::npos);
+}
+
+// ---- native console words (core/console_args.h), the console (core/console.h), the tracer (core/trace.h) ----
+#include "core/console.h"
+#include "core/console_args.h"
+#include "core/trace.h"
+
+#include <fstream>
+#include <sstream>
+
+namespace {
+namespace cn = shvi::console;
+
+NativeEntry FakeNative(const char* name, std::uint64_t id, int args, const char* ret, std::vector<std::string> params,
+                       const char* confidence = "verified-high") {
+    NativeEntry n;
+    n.name = name;
+    n.id = id;
+    n.rva = 0x1000;
+    n.args = args;
+    n.ret = ret;
+    n.params = std::move(params);
+    n.confidence = confidence;
+    return n;
+}
+
+std::vector<NativeEntry> FakeTable() {
+    return {
+        FakeNative("PLAYER_PED_ID", 0x6471F11FF69D8A77, 0, "entity", {}),
+        FakeNative("GET_ENTITY_COORDS", 0x6C660BB25792A0F9, 3, "vector3", {"entity", "bool"}),
+        FakeNative("SET_ENTITY_COORDS", 0xF9F5FD94F97BC258, 9, "",
+                   {"entity", "vector3", "bool", "bool", "bool", "bool", "float"}),
+        FakeNative("GET_VEHICLE_PED_IS_USING", 0xE5D157829F6B52FE, 3, "entity", {"entity", "bool"}),
+        FakeNative("SET_CLOCK_TIME", 0x1111, 3, "", {"int", "int", "int"}),
+        FakeNative("DISABLE_CONTROL_ACTION", 0xF863094301664992, 3, "", {"int", "uint", "bool"}),
+        FakeNative("PRINTSTRING", 0x5B0F1F5A271C2DD5, 1, "", {"string"}),
+        FakeNative("GET_GROUND_Z_FOR_3D_COORD", 0x2222, 4, "bool", {"vector3", "any", "bool"}),
+        FakeNative("_0x0207ADBAA8BE3B91", 0x0207ADBAA8BE3B91, 2, "", {}, "unnamed"),
+        FakeNative("GET_GAME_TIMER", 0x3333, 0, "int", {}),
+    };
+}
+
+std::uint64_t Bits(float f) {
+    std::uint32_t b;
+    std::memcpy(&b, &f, 4);
+    return b;
+}
+}  // namespace
+
+TEST(console_types_cells_and_signature) {
+    CHECK(cn::ParamCells("entity") == 2 && cn::ParamCells("Vector3") == 2 && cn::ParamCells("int") == 1);
+    CHECK(cn::ParamCells("cells4") == 4 && cn::ParamCells("") == 1);
+    CHECK(cn::ResultCells("") == 0 && cn::ResultCells("vector3") == 2 && cn::ResultCells("cells10") == 10);
+    auto t = FakeTable();
+    CHECK(cn::EffectiveParams(t[2]).size() == 7);                                  // entity + vector3 + 4 bools + float
+    CHECK(cn::EffectiveParams(t[8]) == std::vector<std::string>({"any", "any"}));  // no types: one "any" per cell
+    NativeEntry wrong = FakeNative("X", 1, 3, "", {"int"});                          // types that don't add up: cells
+    CHECK(cn::EffectiveParams(wrong).size() == 3);
+    CHECK(cn::Signature(t[1]) == "GET_ENTITY_COORDS(entity, bool) -> vector3  [verified-high]");
+}
+
+TEST(console_tokens_and_numbers) {
+    auto t = cn::Tokenize("  SET_CLOCK_TIME 12,0 (0) \"two words\"\t$1 ");
+    CHECK(t == std::vector<std::string>({"SET_CLOCK_TIME", "12", "0", "0", "\"two words\"", "$1"}));
+    std::uint64_t v = 0;
+    CHECK(cn::ParseInt("12", &v) && v == 12);
+    CHECK(cn::ParseInt("-1", &v) && v == 0xFFFFFFFFFFFFFFFFull);
+    CHECK(cn::ParseInt("0x1F", &v) && v == 0x1F);
+    CHECK(!cn::ParseInt("1.5", &v) && !cn::ParseInt("0x", &v) && !cn::ParseInt("abc", &v) && !cn::ParseInt("--1", &v));
+    float f = 0;
+    CHECK(cn::ParseFloat("1.5f", &f) && f == 1.5f);
+    CHECK(cn::ParseFloat("-2", &f) && f == -2.0f);
+    CHECK(!cn::ParseFloat("0x10", &f) && !cn::ParseFloat("nan", &f) && !cn::ParseFloat("1.5x", &f));
+    CHECK(cn::ParseBool("TRUE", &v) && v == 1 && cn::ParseBool("off", &v) && v == 0 && !cn::ParseBool("2", &v));
+}
+
+TEST(console_catalog_finds_by_name_id_and_prefix) {
+    cn::NativeCatalog c(FakeTable());
+    CHECK(c.ByName("get_entity_coords") && c.ByName("get_entity_coords")->id == 0x6C660BB25792A0F9);
+    CHECK(c.ByName("_0X0207ADBAA8BE3B91") && c.ByName("_0x0207adbaa8be3b91")->name == "_0x0207ADBAA8BE3B91");
+    CHECK(c.ById(0xF9F5FD94F97BC258) && c.ById(0xF9F5FD94F97BC258)->name == "SET_ENTITY_COORDS");
+    CHECK(c.ById(EngineHash("SET_CLOCK_TIME")) && c.ById(EngineHash("SET_CLOCK_TIME"))->name == "SET_CLOCK_TIME");
+    CHECK(c.Match("get_*").size() == 4);
+    CHECK(c.Match("0x6C660BB25792A0F9").size() == 1 && c.Match("SET_CLOCK_TIME").size() == 1);
+    CHECK(c.Match("NOPE").empty() && c.Match("0x9999").empty());
+    auto s = c.Search("COORD", 10);  // none starts with it: the names that contain it, in order
+    CHECK(s.size() == 3 && s[0]->name == "GET_ENTITY_COORDS" && s[2]->name == "SET_ENTITY_COORDS");
+    auto p = c.Search("SET_", 10);
+    CHECK(p.size() == 2 && p[0]->name == "SET_CLOCK_TIME" && p[1]->name == "SET_ENTITY_COORDS");
+    CHECK(c.Complete("get_e") == "GET_ENTITY_COORDS");
+    CHECK(c.Complete("get_") == "GET_ENTITY_COORDS");  // the shared prefix adds nothing: the first match
+    CHECK(c.Complete("SET") == "SET_");
+    CHECK(c.Complete("zzz").empty());
+}
+
+TEST(console_args_read_by_type) {
+    std::vector<cn::Result> results(1);
+    results[0].type = "vector3";
+    results[0].cells[0] = Bits(1.0f) | (Bits(2.0f) << 32);
+    results[0].cells[1] = Bits(3.0f);
+    results[0].count = 2;
+    std::uint64_t scratch[cn::kScratchBuffers][cn::kScratchCells];
+    std::memset(scratch, 0xAB, sizeof scratch);
+    std::deque<std::string> strings;
+    cn::ArgEnv env;
+    env.word = [](const std::string& u, std::string_view type, std::uint64_t out[2]) {
+        if (u == "ME" && type == "entity") return out[0] = 0x11, out[1] = 0x22, true;
+        return false;
+    };
+    env.results = &results;
+    env.scratch = scratch;
+    env.strings = &strings;
+    std::vector<std::uint64_t> cells;
+    std::string err;
+    const std::vector<std::string> set = {"entity", "vector3", "bool", "bool", "bool", "bool", "float"};
+    CHECK(cn::ParseArgs(set, cn::Tokenize("X me $1 false true 0 1 -1.0"), 1, env, &cells, &err));
+    CHECK(cells == std::vector<std::uint64_t>({0x11, 0x22, results[0].cells[0], results[0].cells[1], 0, 1, 0, 1,
+                                               Bits(-1.0f)}));
+    cells.clear();
+    CHECK(cn::ParseArgs(set, cn::Tokenize("X 1A:2B 1 2 3 no no no no 0"), 1, env, &cells, &err));
+    CHECK(cells.size() == 9 && cells[0] == 0x1A && cells[1] == 0x2B && cells[2] == (Bits(1.0f) | (Bits(2.0f) << 32)) &&
+          cells[3] == Bits(3.0f));
+    // int/uint: "text" is its joaat; string: a pointer to the text, alive in `strings`
+    cells.clear();
+    CHECK(cn::ParseArgs({"int", "uint", "bool"}, cn::Tokenize("X 0 \"INPUT_JUMP\" true"), 1, env, &cells, &err));
+    CHECK(cells.size() == 3 && cells[1] == Joaat("input_jump") && cells[2] == 1);
+    cells.clear();
+    CHECK(cn::ParseArgs({"string"}, cn::Tokenize("X \"hello there\""), 1, env, &cells, &err));
+    CHECK(cells.size() == 1 && std::strcmp(reinterpret_cast<const char*>(cells[0]), "hello there") == 0);
+    // &n: a zeroed buffer; any: floats, hex
+    cells.clear();
+    CHECK(cn::ParseArgs({"any", "any", "any"}, cn::Tokenize("X &3 1.5 0xFF"), 1, env, &cells, &err));
+    CHECK(cells[0] == reinterpret_cast<std::uintptr_t>(scratch[3]) && scratch[3][0] == 0 && scratch[3][7] == 0 &&
+          scratch[2][0] == 0xABABABABABABABABull && cells[1] == Bits(1.5f) && cells[2] == 0xFF);
+    cells.clear();
+    CHECK(cn::ParseArgs({"int"}, cn::Tokenize("X -1"), 1, env, &cells, &err) && cells[0] == 0xFFFFFFFFFFFFFFFFull);
+    // errors
+    cells.clear();
+    CHECK(!cn::ParseArgs({"int", "int"}, cn::Tokenize("X 1"), 1, env, &cells, &err) &&
+          err.find("missing argument 2") != std::string::npos);
+    CHECK(!cn::ParseArgs({"int"}, cn::Tokenize("X 1 2"), 1, env, &cells, &err) && err.find("too many") != std::string::npos);
+    CHECK(!cn::ParseArgs({"float"}, cn::Tokenize("X abc"), 1, env, &cells, &err));
+    CHECK(!cn::ParseArgs({"entity"}, cn::Tokenize("X veh"), 1, env, &cells, &err));  // the fake knows only `me`
+    CHECK(!cn::ParseArgs({"vector3"}, cn::Tokenize("X 1 2"), 1, env, &cells, &err));
+    CHECK(!cn::ParseArgs({"int"}, cn::Tokenize("X $2"), 1, env, &cells, &err));
+    CHECK(!cn::ParseArgs({"int"}, cn::Tokenize("X &8"), 1, env, &cells, &err));
+}
+
+TEST(console_formats_cells_by_type) {
+    cn::StringProbe probe = [](std::uint64_t a, std::string* out) {
+        if (a != 0x7000000) return false;
+        *out = "veh_name";
+        return true;
+    };
+    std::uint64_t c[4] = {0xFFFFFFFF, Bits(2.5f), 1, 0};
+    CHECK(cn::FormatCells({"int", "float", "bool"}, c, 3, probe) == "-1, 2.5, true");
+    std::uint64_t e[2] = {0x1A, 0x2B};
+    CHECK(cn::FormatResult("entity", e, probe) == "1A:2B");
+    std::uint64_t none[2] = {0, 0};
+    CHECK(cn::FormatResult("entity", none, probe) == "none");
+    std::uint64_t v[2] = {Bits(1.0f) | (Bits(-2.0f) << 32), Bits(3.5f)};
+    CHECK(cn::FormatResult("vector3", v, probe) == "(1.000, -2.000, 3.500)");
+    std::uint64_t h[1] = {0xB779A091};
+    CHECK(cn::FormatResult("uint", h, probe) == "0xB779A091");
+    std::uint64_t key[1] = {0x6B13B6B43F959856};
+    CHECK(cn::FormatResult("uint", key, probe) == "0x6B13B6B43F959856");
+    CHECK(cn::FormatAny(5, probe) == "5" && cn::FormatAny(0x7000000, probe) == "0x7000000 \"veh_name\"");
+    CHECK(cn::FormatAny(Bits(12.5f), probe) == "0x41480000 (12.5f?)");
+    CHECK(cn::FormatCells({"int"}, c, 2, probe) == "0xFFFFFFFF, 0x40200000 (2.5f?)");  // types that don't fit: raw
+    CHECK(cn::FormatResult("cells4", c, probe) == "0xFFFFFFFF, 0x40200000 (2.5f?), 1, 0");
+    CHECK(cn::FormatResult("", c, probe).empty());
+}
+
+namespace {
+struct FakeCall {
+    std::uint64_t hash;
+    std::vector<std::uint64_t> cells;
+};
+std::vector<FakeCall> g_consoleCalls;
+
+cn::Env FakeEnv(const std::wstring& dir = {}) {
+    cn::Env env;
+    env.dir = dir;
+    env.natives = FakeTable();
+    env.call = [](std::uint64_t hash, const std::vector<std::uint64_t>& cells, std::uint64_t ret[4], std::string* why) {
+        g_consoleCalls.push_back({hash, cells});
+        std::memset(ret, 0, 4 * sizeof(std::uint64_t));
+        if (hash == EngineHash("PLAYER_PED_ID")) {
+            ret[0] = 0x11, ret[1] = 0x22;
+        } else if (hash == EngineHash("GET_VEHICLE_PED_IS_USING")) {
+            ret[0] = 0x33, ret[1] = 0x44;
+        } else if (hash == EngineHash("GET_ENTITY_COORDS")) {
+            ret[0] = Bits(1.5f) | (Bits(-2.0f) << 32), ret[1] = Bits(3.0f);
+        } else if (hash == EngineHash("GET_GROUND_Z_FOR_3D_COORD")) {
+            *reinterpret_cast<float*>(cells[2]) = 4.25f;  // writes through its out-pointer
+            ret[0] = 1;
+        } else if (hash == 0xDEAD) {
+            *why = "not bound in this build";
+            return false;
+        } else if (hash == EngineHash("_0x0207ADBAA8BE3B91")) {
+            ret[0] = 7, ret[1] = 8, ret[2] = 9, ret[3] = 10;
+        }
+        return true;
+    };
+    return env;
+}
+
+bool Contains(const std::vector<std::string>& lines, const std::string& s) {
+    for (const auto& l : lines)
+        if (l.find(s) != std::string::npos) return true;
+    return false;
+}
+
+std::string ReadAll(const std::wstring& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+}  // namespace
+
+TEST(console_calls_natives_by_name_with_results) {
+    g_consoleCalls.clear();
+    cn::Console c(FakeEnv());
+    c.SetNativesAllowed(true);
+    c.Execute("get_entity_coords me false");
+    CHECK(g_consoleCalls.size() == 2);  // PLAYER_PED_ID for `me`, then the call
+    CHECK(g_consoleCalls.back().hash == EngineHash("GET_ENTITY_COORDS") &&
+          g_consoleCalls.back().cells == std::vector<std::uint64_t>({0x11, 0x22, 0}));
+    CHECK(c.Results().size() == 1 && Contains(c.Lines(), "$1 = (1.500, -2.000, 3.000)"));
+
+    c.Execute("SET_ENTITY_COORDS veh $1 false false false false -1.0");
+    CHECK(g_consoleCalls.back().cells ==
+          std::vector<std::uint64_t>({0x33, 0x44, Bits(1.5f) | (Bits(-2.0f) << 32), Bits(3.0f), 0, 0, 0, 0, Bits(-1.0f)}));
+    CHECK(Contains(c.Lines(), "done"));
+
+    c.Execute("GET_GROUND_Z_FOR_3D_COORD here &1 true");  // here = GET_ENTITY_COORDS(me); the out-buffer is shown
+    CHECK(Contains(c.Lines(), "$2 = true") && Contains(c.Lines(), "&1 = ") && c.Results().size() == 2);
+
+    c.Execute("DISABLE_CONTROL_ACTION 0 \"INPUT_JUMP\" true");
+    CHECK(g_consoleCalls.back().cells == std::vector<std::uint64_t>({0, Joaat("INPUT_JUMP"), 1}));
+
+    const std::size_t before = g_consoleCalls.size();
+    c.Execute("SET_CLOCK_TIME 12 0");  // a missing argument: no call, the signature shown
+    CHECK(g_consoleCalls.size() == before && Contains(c.Lines(), "missing argument 3") &&
+          Contains(c.Lines(), "SET_CLOCK_TIME(int, int, int)"));
+    c.Execute("NO_SUCH_NATIVE 1");
+    CHECK(g_consoleCalls.size() == before && Contains(c.Lines(), "no native or command NO_SUCH_NATIVE"));
+    c.Execute("call 0x0207ADBAA8BE3B91 1 2");  // by id: raw cells, four result cells
+    CHECK(g_consoleCalls.back().hash == EngineHash("_0x0207ADBAA8BE3B91") &&
+          g_consoleCalls.back().cells == std::vector<std::uint64_t>({1, 2}));
+    CHECK(Contains(c.Lines(), "$3 = 7, 8, 9, 10"));
+    c.Execute("call 0xDEAD");
+    CHECK(Contains(c.Lines(), "0xDEAD: not bound in this build"));
+    c.Execute("# just a note");
+    CHECK(g_consoleCalls.back().hash == 0xDEAD);
+
+    c.Execute("info set_entity_coords");
+    CHECK(Contains(c.Lines(), "SET_ENTITY_COORDS(entity, vector3, bool, bool, bool, bool, float)") &&
+          Contains(c.Lines(), "id 0xF9F5FD94F97BC258"));
+    c.Execute("find COORD");
+    CHECK(Contains(c.Lines(), "3 found"));
+    c.Execute("peek &1 16");
+    CHECK(Contains(c.Lines(), "+000  00 00 88 40"));  // 4.25f, written by the fake native
+    c.Execute("peek 0x10");
+    CHECK(Contains(c.Lines(), "0x10: not readable"));
+
+    c.SetNativesAllowed(false);  // the game is not in play: no native runs
+    const std::size_t n = g_consoleCalls.size();
+    c.Execute("GET_GAME_TIMER");
+    CHECK(g_consoleCalls.size() == n && Contains(c.Lines(), "natives are off"));
+}
+
+TEST(console_runs_console_run_and_logs) {
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring dir = std::wstring(tmp) + L"shvi_console_test";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    DeleteFileW((dir + L"\\console.log").c_str());
+    {
+        std::ofstream f(dir + L"\\console.run", std::ios::binary | std::ios::trunc);
+        f << "# a scripted session\r\nSET_CLOCK_TIME 1 2 3\r\nwait 0\nSET_CLOCK_TIME 4 5 6\n";
+    }
+    g_consoleCalls.clear();
+    {
+        cn::Console c(FakeEnv(dir));
+        CHECK(!c.Tick(false) && g_consoleCalls.empty());  // waits for the game to be in play
+        c.Tick(true);
+        CHECK(g_consoleCalls.size() == 1 && g_consoleCalls[0].cells == std::vector<std::uint64_t>({1, 2, 3}));
+        c.Tick(true);  // after `wait 0`
+        CHECK(g_consoleCalls.size() == 2 && g_consoleCalls[1].cells == std::vector<std::uint64_t>({4, 5, 6}));
+        c.Tick(true);  // the file is unchanged: nothing more
+        CHECK(g_consoleCalls.size() == 2 && !c.Open());
+    }
+    const std::string log = ReadAll(dir + L"\\console.log");
+    CHECK(log.find("console.run changed: 4 lines") != std::string::npos);
+    CHECK(log.find("> # a scripted session") != std::string::npos && log.find("> SET_CLOCK_TIME 4 5 6") != std::string::npos);
+    CHECK(log.find("> wait 0") != std::string::npos && log.find("] done") != std::string::npos);
+}
+
+TEST(console_keys_toggle_edit_and_queue) {
+    g_consoleCalls.clear();
+    cn::Console c(FakeEnv());
+    const LPARAM grave = 0x29 << 16;
+    CHECK(!c.KeyMessage(WM_KEYDOWN, 'A', 0));          // closed: keys pass
+    CHECK(c.KeyMessage(WM_KEYDOWN, VK_OEM_3, grave));  // ` opens it and is taken
+    CHECK(c.KeyMessage(WM_CHAR, '`', 0));              // with its character
+    CHECK(c.Open());
+    CHECK(c.KeyMessage(WM_KEYDOWN, VK_TAB, 0));        // nothing typed: Tab does nothing
+    CHECK(c.KeyMessage(WM_CHAR, 'x', 0));              // characters are taken (text comes from the key-downs)
+    CHECK(!c.KeyMessage(WM_KEYUP, 'A', 0));            // key-ups pass: nothing stays held down in the game
+    CHECK(c.KeyMessage(WM_KEYDOWN, VK_ESCAPE, 0) && !c.Open());
+    CHECK(!c.KeyMessage(WM_MOUSEMOVE, 0, 0));
+    CHECK(c.KeyMessage(WM_KEYDOWN, VK_OEM_5, grave) && c.Open());  // the same key by scan code (German ^)
+    c.KeyMessage(WM_KEYDOWN, VK_RETURN, 0);                         // an empty line queues nothing
+    CHECK(c.Tick(true) && g_consoleCalls.empty());                  // open: it drew
+    draw::List().Clear();
+}
+
+namespace {
+constexpr std::uint64_t kFakeSumId = 0x5EED5EED12345678ull;
+// A stand-in for a VI native handler: a negative count asks for its id, as in the game's prologue.
+__declspec(noinline) void FakeSumHandler(rage::ViNativeContext* c) {
+    if (static_cast<std::int32_t>(c->argCount) < 0) {
+        c->args[0] = kFakeSumId;
+        return;
+    }
+    c->ret[0] = static_cast<std::uint64_t>(
+        static_cast<std::int64_t>(static_cast<std::int32_t>(c->args[0]) + static_cast<std::int32_t>(c->args[1])));
+}
+rage::ViNativeHandler volatile g_fakeSum = &FakeSumHandler;
+
+std::uint64_t CallSum(std::uint64_t a, std::uint64_t b) {
+    std::uint64_t cells[2] = {a, b}, ret[1] = {0};
+    rage::ViNativeContext ctx{cells, ret, 2, 1};
+    g_fakeSum(&ctx);  // through the volatile pointer, as a game script's call reaches it
+    return ret[0];
+}
+}  // namespace
+
+TEST(trace_detours_a_handler_and_skips_ours) {
+    namespace tr = shvi::trace;
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    const std::wstring log = std::wstring(tmp) + L"shvi_trace_test.log";
+    DeleteFileW(log.c_str());
+    tr::Options o;
+    o.logPath = log;
+    o.caller = [] { return std::string("script 0xE472B687"); };
+    tr::Configure(o);
+
+    NativeEntry sum = FakeNative("TEST_SUM", kFakeSumId, 2, "int", {"int", "int"});
+    tr::Target t{kFakeSumId, &sum, reinterpret_cast<void*>(&FakeSumHandler)};
+    CHECK(tr::Start({t}, "TEST_SUM").find("tracing 1 natives (+1)") != std::string::npos);
+    CHECK(tr::GetStats().hooked == 1);
+    CHECK(CallSum(2, 3) == 5 && CallSum(2, 3) == 5 && CallSum(2, 0xFFFFFFFF) == 1);
+    {
+        tr::OursScope ours;  // the hook's or a plugin's own call
+        CHECK(CallSum(40, 2) == 42);
+    }
+    // ...and a call through the invoker, the path plugins and the console take
+    Invoker inv([](std::uint64_t h) {
+        return h == 77 ? NativeTarget(&detail::ViNativeThunk, reinterpret_cast<void*>(&FakeSumHandler)) : NativeTarget{};
+    });
+    CHECK(inv.Invoke<int>(77, 10, 20) == 30);
+    std::uint64_t id[1] = {0};  // an id query is not a call
+    rage::ViNativeContext q{id, nullptr, 0xFFFFFFFFu, 0};
+    g_fakeSum(&q);
+    CHECK(id[0] == kFakeSumId);
+    auto st = tr::GetStats();
+    CHECK(st.calls == 3 && st.oursSkipped == 2);
+    CHECK(tr::Status().find("tracing 1 natives") != std::string::npos);
+    CHECK(tr::Start({t}, "TEST_SUM").find("(+0)") != std::string::npos);  // already on
+    CHECK(tr::Stop().find("stopped tracing 1") != std::string::npos);
+    CHECK(CallSum(5, 6) == 11 && tr::GetStats().calls == 3);  // off: the handler runs as before, untraced
+
+    std::string text = ReadAll(log);
+    CHECK(text.find("script 0xE472B687  TEST_SUM(2, 3) -> 5") != std::string::npos);
+    CHECK(text.find("TEST_SUM(2, -1) -> 1") != std::string::npos);
+    CHECK(text.find("TEST_SUM(40") == std::string::npos && text.find("TEST_SUM(10") == std::string::npos);
+    const std::size_t first = text.find("TEST_SUM(2, 3)");
+    CHECK(first != std::string::npos && text.find("TEST_SUM(2, 3)", first + 1) == std::string::npos);  // once each
+    CHECK(text.find("trace off: TEST_SUM called 3 times, 2 distinct calls logged") != std::string::npos);
+
+    // trace count: totals per native, ours left out
+    CHECK(tr::StartCount({t}, 30).find("counting calls to 1 natives") != std::string::npos);
+    for (int i = 0; i < 5; ++i) CallSum(i, i);
+    {
+        tr::OursScope ours;
+        CallSum(1, 1);
+    }
+    CHECK(!tr::Poll());  // 30 s are not up
+    CHECK(tr::Start({t}, "TEST_SUM").find("untrace first") != std::string::npos);
+    CHECK(tr::Stop().find("count done: 5 calls to 1 natives") != std::string::npos);
+    text = ReadAll(log);
+    CHECK(text.find("5 calls by game scripts to 1 natives") != std::string::npos && text.find("/s  TEST_SUM") != std::string::npos);
+
+    // trace find: a watched value in an argument or in the result
+    CHECK(tr::StartFind({t}, {77}).find("watching 1 natives for 1 values") != std::string::npos);
+    CallSum(77, 1);
+    CallSum(70, 7);
+    CallSum(1, 2);
+    CallSum(77, 1);  // the same arguments again: logged once
+    CHECK(tr::Stop().find("find off: 2 calls logged") != std::string::npos);
+    text = ReadAll(log);
+    CHECK(text.find("find arg0  script 0xE472B687  TEST_SUM(77, 1) -> 78") != std::string::npos);
+    CHECK(text.find("find ret  script 0xE472B687  TEST_SUM(70, 7) -> 77") != std::string::npos);
+    CHECK(text.find("TEST_SUM(1, 2)") == std::string::npos);
+    CHECK(tr::Stop() == "nothing is traced");
+    CHECK(tr::Start({tr::Target{1, nullptr, nullptr}}, "X").find("1 skipped") != std::string::npos);  // no handler
+    tr::Configure({});
+}
+
+#include <MinHook.h>
+
+// A handler that starts as 122 of the Xbox build's do: push rsi; sub rsp,40h; vmovaps [rsp+30h],xmm6; then the
+// id guard. MinHook's decoder fails on the VEX instruction; the tracer's fallback detour takes it.
+TEST(trace_fallback_detour_takes_vex_prologues) {
+    namespace tr = shvi::trace;
+    std::uint8_t code[] = {
+        0x56, 0x48, 0x83, 0xEC, 0x40,              // push rsi; sub rsp, 40h
+        0xC5, 0xF8, 0x29, 0x74, 0x24, 0x30,        // vmovaps [rsp+30h], xmm6
+        0x83, 0x79, 0x10, 0x00, 0x78, 0x1D,        // cmp dword [rcx+10h], 0; js cold
+        0x48, 0x8B, 0x01, 0x48, 0x8B, 0x10,        // mov rax, [rcx] (args); mov rdx, [rax]
+        0x48, 0x03, 0x50, 0x08,                    // add rdx, [rax+8]
+        0x48, 0x8B, 0x41, 0x08, 0x48, 0x89, 0x10,  // mov rax, [rcx+8] (ret); mov [rax], rdx
+        0xC5, 0xF8, 0x28, 0x74, 0x24, 0x30,        // done: vmovaps xmm6, [rsp+30h]
+        0x48, 0x83, 0xC4, 0x40, 0x5E, 0xC3,        // add rsp, 40h; pop rsi; ret
+        0x48, 0x8B, 0x01, 0x48, 0xBA,              // cold: mov rax, [rcx]; mov rdx, id
+        0x78, 0x56, 0x34, 0x12, 0xED, 0x5E, 0xED, 0x5E,
+        0x48, 0x89, 0x10, 0xEB, 0xE2,              // mov [rax], rdx; jmp done
+    };
+    static_assert(sizeof(code) == 64);
+    auto* fn = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    CHECK(fn != nullptr);
+    if (!fn) return;
+    std::memcpy(fn, code, sizeof code);
+    CHECK(tr::OwnDetourLength(fn, sizeof code) == 15);
+    std::uint8_t plain[] = {0x48, 0x8B, 0x01, 0xC3};
+    CHECK(tr::OwnDetourLength(plain, sizeof plain) == 0);  // an instruction it doesn't know: no fallback
+    MH_Initialize();
+    void* tramp = nullptr;
+    CHECK(MH_CreateHook(fn, reinterpret_cast<void*>(&FakeSumHandler), &tramp) == MH_ERROR_UNSUPPORTED_FUNCTION);
+
+    rage::ViNativeHandler volatile h = reinterpret_cast<rage::ViNativeHandler>(fn);
+    auto sum = [&](std::uint64_t a, std::uint64_t b) {
+        std::uint64_t cells[2] = {a, b}, ret[1] = {0};
+        rage::ViNativeContext ctx{cells, ret, 2, 1};
+        h(&ctx);
+        return ret[0];
+    };
+    CHECK(sum(3, 4) == 7);
+
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    const std::wstring log = std::wstring(tmp) + L"shvi_trace_fallback_test.log";
+    DeleteFileW(log.c_str());
+    tr::Options o;
+    o.logPath = log;
+    tr::Configure(o);
+    NativeEntry e = FakeNative("VEX_SUM", kFakeSumId, 2, "int", {"int", "int"});
+    CHECK(tr::Start({tr::Target{kFakeSumId, &e, fn}}, "VEX_SUM").find("(+1)") != std::string::npos);
+    CHECK(fn[0] == 0xFF && fn[1] == 0x25);  // patched: jmp [rip]
+    CHECK(sum(3, 4) == 7 && sum(10, 20) == 30);
+    {
+        tr::OursScope ours;
+        CHECK(sum(1, 1) == 2);
+    }
+    std::uint64_t id[1] = {0};
+    rage::ViNativeContext q{id, nullptr, 0xFFFFFFFFu, 0};
+    h(&q);
+    CHECK(id[0] == kFakeSumId);
+    CHECK(tr::GetStats().calls == 2 && tr::GetStats().oursSkipped == 1);
+    CHECK(tr::Stop().find("stopped tracing 1") != std::string::npos);
+    CHECK(std::memcmp(fn, code, sizeof code) == 0);  // the original bytes are back
+    CHECK(sum(5, 6) == 11 && tr::GetStats().calls == 2);
+    CHECK(tr::Start({tr::Target{kFakeSumId, &e, fn}}, "VEX_SUM").find("(+1)") != std::string::npos);  // again
+    CHECK(sum(8, 9) == 17 && tr::GetStats().calls == 1);
+    tr::Stop();
+    const std::string text = ReadAll(log);
+    CHECK(text.find("VEX_SUM(3, 4) -> 7") != std::string::npos && text.find("VEX_SUM(10, 20) -> 30") != std::string::npos &&
+          text.find("VEX_SUM(8, 9) -> 17") != std::string::npos && text.find("VEX_SUM(1, 1)") == std::string::npos);
+    tr::Configure({});
 }
