@@ -6,11 +6,10 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 # ---------------------------------------------------------------- platform
-# One tree, three platforms (sdk/include/shvi/shvi.h, "Platforms"):
+# One tree, two platforms (sdk/include/shvi/shvi.h, "Platforms"):
 #   win64  MSVC on Windows: the game core, proxy loaders, tools, samples as .asi, all tests
-#   ps5    -DCMAKE_TOOLCHAIN_FILE=sdk/cmake/toolchains/ps5.cmake: the ELF loader payload and the
-#          samples as self-contained PS5 mod images (<mod>.elf)
 #   sim    any other desktop compiler (Linux/macOS): the engine, shvi_sim and the samples as .so
+# PS5 builds use the separate scripthook-vi-ps5 repository.
 include(sdk/cmake/ShviMod.cmake)
 message(STATUS "ScriptHook VI platform: ${SHVI_PLATFORM}")
 if(NOT SHVI_PLATFORM STREQUAL "win64")
@@ -139,7 +138,7 @@ shvi_add_mod(script_tasks SOURCES samples/script_tasks/script_tasks.cpp NO_INSTA
 # The trainer: mod-menu logic on the generated NativeDB wrappers (sdk/include/shvi/natives_full.hpp).
 shvi_add_mod(trainer SOURCES samples/trainer/trainer_main.cpp NO_INSTALL)
 
-# ---------------------------------------------------------------- portable engine (sim, PS5 runtime)
+# ---------------------------------------------------------------- portable engine (sim)
 include(cmake/engine.cmake)
 
 enable_testing()
