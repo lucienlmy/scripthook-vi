@@ -60,6 +60,20 @@ public:
     // Hold a strong, script-owned reference to a script object; *pin is an opaque id for Unpin.
     virtual int PinObject(std::uint64_t /*object*/, std::uint64_t* /*pin*/) { return SHVI_E_UNSUPPORTED; }
     virtual int UnpinObject(std::uint64_t /*pin*/) { return SHVI_E_UNSUPPORTED; }
+
+    // ABI 1.12 ped_create virtuals: match GameProfile interface (game_profile.h).
+    virtual bool SupportsPedCreate() const { return false; }
+    virtual int PedCreateStart(std::uint64_t /*model*/, float /*x*/, float /*y*/, float /*z*/,
+                               float /*heading*/, std::uint64_t* /*task*/) {
+        return SHVI_E_UNSUPPORTED;
+    }
+    virtual int ReadCreationTask(std::uint64_t /*task*/, std::int32_t* /*status*/, std::uint64_t /*ref*/[2]) {
+        return SHVI_E_UNSUPPORTED;
+    }
+    virtual int TaskIsCompleted(std::uint64_t /*task*/, std::int32_t* /*done*/) {
+        return SHVI_E_UNSUPPORTED;
+    }
+    virtual int OwnerTick() { return SHVI_OK; }
 };
 
 class NullScripts final : public ScriptBackend {};

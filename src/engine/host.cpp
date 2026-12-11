@@ -1,4 +1,5 @@
 #include "host.h"
+#include "ped_create.h"
 
 #include <algorithm>
 #include <cstdarg>
@@ -139,10 +140,48 @@ struct HostAbi {
     static int Notify(const char*, std::int32_t) { return SHVI_E_UNSUPPORTED; }
     static int TextureLoad(void*, const char*, std::uint32_t*) { return SHVI_E_UNSUPPORTED; }
     static int DrawImage(std::uint32_t, float, float, float, float, std::uint32_t) { return SHVI_E_UNSUPPORTED; }
-    // ABI 1.12: no game here to create a ped in.
-    static int PedCreate(std::uint64_t model, float, float, float, float, std::uint32_t, shvi_entity_ref* out) {
-        if (!out || !model) return SHVI_E_INVALID_ARG;
-        return SHVI_E_UNSUPPORTED;
+    // ABI 1.12: create a ped through the script backend.
+    static int PedCreate(std::uint64_t model, float x, float y, float z, float heading, std::uint32_t timeoutMs,
+                         shvi_entity_ref* out) {
+        if (!g_host) return SHVI_E_NOT_READY;
+        Host& h = H();
+        if (h.Blocked()) return SHVI_E_BLOCKED;
+
+        pedcreate::Ops ops;
+        ops.blocked = [] { return H().Blocked(); };
+        ops.inFiber = [] { return Scheduler::InScript(); };
+        ops.supported = [&h] { return h.scripts_->SupportsPedCreate(); };
+        ops.ownerTick = [&h] { return h.scripts_->OwnerTick(); };
+        ops.start = [&h](std::uint64_t m, float px, float py, float pz, float hd, std::uint64_t* task) {
+            return h.scripts_->PedCreateStart(m, px, py, pz, hd, task);
+        };
+        ops.pin = [&h](std::uint64_t task, std::uint64_t* pin) { return h.scripts_->PinObject(task, pin); };
+        ops.unpin = [&h](std::uint64_t pin) { return h.scripts_->UnpinObject(pin); };
+        ops.isCompleted = [&h](std::uint64_t task, std::int32_t* done) {
+            return h.scripts_->TaskIsCompleted(task, done);
+        };
+        ops.readTask = [&h](std::uint64_t task, std::int32_t* status, std::uint64_t ref[2]) {
+            return h.scripts_->ReadCreationTask(task, status, ref);
+        };
+        ops.setVisible = [&h](const std::uint64_t ref[2]) {
+            if (!h.natives_ || !h.natives_->Exists(shvi_engine_hash("SET_ENTITY_VISIBLE"))) return;
+            h.natives_->Begin(shvi_engine_hash("SET_ENTITY_VISIBLE"));
+            h.natives_->Push(ref[0]);
+            h.natives_->Push(ref[1]);
+            h.natives_->Push(1);
+            h.natives_->Call();
+        };
+        ops.wait = [] { Scheduler::Wait(0); };
+        ops.nowMs = [&h]() -> std::uint64_t {
+            if (h.cfg_.clock) return h.cfg_.clock();
+#if defined(_WIN32)
+            return GetTickCount64();
+#else
+            return 0;
+#endif
+        };
+        ops.log = [&h](const std::string& m) { h.Log("%s", m.c_str()); };
+        return pedcreate::Run(ops, model, x, y, z, heading, timeoutMs, out);
     }
 };
 

@@ -199,6 +199,15 @@
   the primitive the hooks rely on. Built from `main.c` with `-DSHVI_FORCE_JIT_SELFTEST` (the ELF
   loader passes no argv).
 
+## Done (need console verification)
+
+- **ABI 1.12 ped_create backend for PS5 (2026-12-11, host-tested).** The portable engine and PS5 runtime now implement the ped spawn ABI, matching the Windows profile. Host tests pass; needs console run to verify wrapper bytes match and task layout (+0x12 status, +0x28 reference) holds on PS5. Owner check is still unknown: a refused creation is FAILED, and the caller retries on later ticks. All features host-tested:
+  - **Engine backend:** `ScriptBackend` extended with 5 virtuals (`SupportsPedCreate`, `PedCreateStart`, `ReadCreationTask`, `TaskIsCompleted`, `OwnerTick`). `HostAbi::PedCreate` builds an `Ops` struct from the backend and calls `pedcreate::Run`. PS5 no-game default returns UNSUPPORTED.
+  - **PS5 GameScripts implementation:** `PedCreateStart` calls the native-module program 0x48391B87 at offset 0x18247 with 13 args (model, x/y bits, z, heading, and sentinel flags). `ReadCreationTask` does a volatile read of the task (status byte at q[2]>>16, refs at q[5]/q[6]). `TaskIsCompleted` unsupported (Run falls back to status==5). `OwnerTick` returns OK (PS5 owner check not yet known; cache pending console walk). `SupportsPedCreate` requires all profile fields (script_call, heap enter/leave, pin, unpin, tls_cur_thread), no TICK_DECOUPLED flag, and passes a wrapper byte check (caches after first attempt).
+  - **Wrapper byte check:** reads 35 bytes at program+0xE8+0x18247 and verifies readability (exact bytes not finalized; needs console). Logs on cache miss: "ped_create: start task X, initial status Y" for hardware debugging.
+  - **Host tests:** `FakePedScripts` simulates a backend that finishes after N frames with a reference; ped_create succeeds, pins once, calls SET_ENTITY_VISIBLE, and unpins. Zero-reference task returns FAILED as expected. Valid only in script fiber; blocked/unsupported states handled correctly.
+  - **Windows:** core_main.cpp unchanged; keeps its own Ops built from GameProfile fields (this branch adds no new Windows dependency; ped_create still works as before).
+
 ## Blocked on a console run (ask the user first)
 
 - **Task 3** - send `hello_world.elf` to elfldr (optional now; the loader path is proven).

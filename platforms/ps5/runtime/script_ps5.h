@@ -28,6 +28,12 @@ public:
     int PinObject(std::uint64_t object, std::uint64_t* pin) override;
     int UnpinObject(std::uint64_t pin) override;
 
+    bool SupportsPedCreate() const override;
+    int PedCreateStart(std::uint64_t model, float x, float y, float z, float heading, std::uint64_t* task) override;
+    int ReadCreationTask(std::uint64_t task, std::int32_t* status, std::uint64_t ref[2]) override;
+    int TaskIsCompleted(std::uint64_t task, std::int32_t* done) override;
+    int OwnerTick() override;
+
     // Called (via the extern "C" shvi_ps5_record_program) from the loader-installed link detour, on a game
     // thread, for every program the patcher finishes. Records the program's name hash -> pointer.
     void RecordProgram(std::uint64_t program);
@@ -54,6 +60,12 @@ private:
 
     std::mutex pinMu_;
     Holder pins_[kMaxPins] = {};
+
+    // Wrapper byte check for ped_create (ABI 1.12): cached after the first check.
+    mutable std::mutex wrapperCheckMu_;
+    mutable int wrapperCheckStatus_ = 0;  // 0 = not checked, 1 = passed, -1 = failed
+
+    bool CheckWrapperBytes() const;
 };
 
 }  // namespace shvi::ps5

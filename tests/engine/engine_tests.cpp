@@ -172,6 +172,133 @@ static void TestHost() {
     CHECK(Logged("online guard latched"));
 }
 
+// ---- ABI 1.12 ped_create
+class FakePedScripts final : public ScriptBackend {
+public:
+    std::uint64_t lastModel = 0;
+    int frames_ = 0, framesUntilDone_ = 3;
+    bool supported_ = true, ownerReady_ = true;
+    int callCount = 0;
+    std::uint64_t taskBuf_[7] = {};
+
+    bool SupportsPedCreate() const override { return supported_; }
+    int OwnerTick() override { return ownerReady_ ? SHVI_OK : SHVI_E_NOT_READY; }
+    int PedCreateStart(std::uint64_t model, float, float, float, float, std::uint64_t* task) override {
+        ++callCount;
+        if (!supported_) return SHVI_E_UNSUPPORTED;
+        if (!ownerReady_) return SHVI_E_NOT_READY;
+        lastModel = model;
+        frames_ = 0;
+        taskBuf_[0] = taskBuf_[1] = 0;
+        *task = reinterpret_cast<std::uint64_t>(taskBuf_);
+        return SHVI_OK;
+    }
+    int ReadCreationTask(std::uint64_t task, std::int32_t* status, std::uint64_t ref[2]) override {
+        if (!task) return SHVI_E_INVALID_ARG;
+        auto* q = reinterpret_cast<std::uint64_t*>(task);
+        *status = frames_ >= framesUntilDone_ ? 5 : 3;
+        ref[0] = frames_ >= framesUntilDone_ ? 0x1234567890ABCDEFull : 0;
+        ref[1] = frames_ >= framesUntilDone_ ? 0xFEDCBA0987654321ull : 0;
+        q[2] = static_cast<std::uint64_t>(*status) << 16;
+        q[5] = ref[0];
+        q[6] = ref[1];
+        return SHVI_OK;
+    }
+    int PinObject(std::uint64_t, std::uint64_t* pin) override {
+        *pin = 1;
+        return SHVI_OK;
+    }
+    int UnpinObject(std::uint64_t) override { return SHVI_OK; }
+    int TaskIsCompleted(std::uint64_t, std::int32_t*) override { return SHVI_E_UNSUPPORTED; }
+    void Tick() { ++frames_; }
+};
+
+class FakePedNatives final : public NativeBackend {
+public:
+    std::vector<std::string> calls;
+    std::uint64_t ret[4] = {};
+
+    void Begin(std::uint64_t hash) override {
+        if (hash == shvi_engine_hash("SET_ENTITY_VISIBLE")) calls.push_back("SET_ENTITY_VISIBLE");
+    }
+    void Push(std::uint64_t) override {}
+    std::uint64_t* Call() override { return ret; }
+    bool Exists(std::uint64_t hash) override { return hash == shvi_engine_hash("SET_ENTITY_VISIBLE"); }
+};
+
+static void TestPedCreate() {
+    g_lines.clear();
+    FakePedNatives natives;
+    FakePedScripts scripts;
+    HostConfig cfg(&natives);
+    cfg.scripts = &scripts;
+    Host h(cfg);
+    g_api = h.Api();
+
+    // With no backend support, unsupported.
+    scripts.supported_ = false;
+    shvi_entity_ref ped{};
+    CHECK(g_api->ped_create(0x6B13B6B43F959856ull, 1.0f, 2.0f, 3.0f, 0.5f, 1000, &ped) == SHVI_E_UNSUPPORTED);
+
+    // With support but not in a script fiber, not ready.
+    scripts.supported_ = true;
+    CHECK(g_api->ped_create(0x6B13B6B43F959856ull, 1.0f, 2.0f, 3.0f, 0.5f, 1000, &ped) == SHVI_E_NOT_READY);
+
+    // Inside a script, it creates and waits.
+    int owner = 0;
+    static bool runScript = false;
+    auto script = [](void*) {
+        shvi_entity_ref ped{};
+        CHECK(g_api->ped_create(0x6B13B6B43F959856ull, 1.0f, 2.0f, 3.0f, 0.5f, 10000, &ped) == SHVI_OK);
+        CHECK(ped.lo == 0x1234567890ABCDEFull);
+        CHECK(ped.hi == 0xFEDCBA0987654321ull);
+        runScript = true;
+        for (;;) g_api->script_wait(0);
+    };
+    CHECK(g_api->script_register(&owner, script, nullptr) == SHVI_OK);
+
+    // Tick until the ped is created (3 frames).
+    for (int i = 0; i < 5; ++i) {
+        h.Frame();
+        scripts.Tick();
+        g_now += 50;
+    }
+    CHECK(runScript);
+    CHECK(natives.calls.size() > 0 && natives.calls[0] == "SET_ENTITY_VISIBLE");
+    CHECK(Logged("ped_create:"));
+    CHECK(Logged("ok"));
+}
+
+static void TestPedCreateFailures() {
+    g_lines.clear();
+    FakePedScripts scripts;
+    HostConfig cfg;
+    cfg.scripts = &scripts;
+    Host h(cfg);
+    g_api = h.Api();
+
+    // Task with no reference is a failure.
+    int owner = 0;
+    scripts.framesUntilDone_ = 1;  // Task finishes immediately with status 5 but no ref.
+    static bool didFail = false;
+    auto script = [](void*) {
+        shvi_entity_ref ped{};
+        int rc = g_api->ped_create(0x6B13B6B43F959856ull, 0, 0, 0, 0, 1000, &ped);
+        CHECK(rc == SHVI_E_FAILED);
+        CHECK(ped.lo == 0 && ped.hi == 0);
+        didFail = true;
+        for (;;) g_api->script_wait(0);
+    };
+    CHECK(g_api->script_register(&owner, script, nullptr) == SHVI_OK);
+    for (int i = 0; i < 5; ++i) {
+        h.Frame();
+        scripts.Tick();
+        g_now += 50;
+    }
+    CHECK(didFail);
+    CHECK(Logged("the game refused it"));
+}
+
 // ---- PS5 pad mapping
 static std::vector<std::pair<std::uint32_t, int>> g_ev;
 static void Emit(std::uint32_t vk, int down, void*) { g_ev.emplace_back(vk, down); }
@@ -260,6 +387,8 @@ int main() {
     TestDrawTextClamps();
     TestDrawUiEntryPoints();
     TestDrawPlatform();
+    TestPedCreate();
+    TestPedCreateFailures();
     if (g_failures) {
         std::printf("%d check(s) failed\n", g_failures);
         return 1;
